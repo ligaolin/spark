@@ -353,7 +353,7 @@ async function uploadBatch(items: { path: string; name: string; isDir: boolean }
     label: items.length === 1 ? `上传 ${items[0].name}` : `上传 ${items.length} 项`,
     items: items.map((it) => ({
       name: it.isDir ? `${it.name}/` : it.name,
-      run: () => activeBackend.value.upload(it.path, joinPath(remoteDir, it.name, '/')),
+      run: (tid) => activeBackend.value.upload(it.path, joinPath(remoteDir, it.name, '/'), tid),
     })),
   })
   await activePanel.value?.refresh()
@@ -484,7 +484,7 @@ async function downloadBatch(items: { path: string; name: string; isDir: boolean
     label: items.length === 1 ? `下载 ${items[0].name}` : `下载 ${items.length} 项`,
     items: items.map((it) => ({
       name: it.isDir ? `${it.name}/` : it.name,
-      run: () => activeBackend.value.download(it.path, joinPath(dir, it.name, '/'), it.isDir),
+      run: (tid) => activeBackend.value.download(it.path, joinPath(dir, it.name, '/'), it.isDir, tid),
     })),
     success: `下载完成，保存位置：${dir}`,
   })
@@ -529,6 +529,7 @@ function optsFromConn(conn: SavedConnection): ConnectOptions {
     useKey: conn.useKey,
     privateKey: conn.privateKey,
     passphrase: conn.passphrase,
+    useAgent: false,
     forwardAgent: conn.forwardAgent,
     defaultDir: conn.defaultDir,
     tls: conn.tls,

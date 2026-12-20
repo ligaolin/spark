@@ -1,5 +1,5 @@
 // 极简事件总线：用于跨组件触发动作（如全局快捷键 -> 终端视图行为）
-type Handler = () => void
+type Handler = (payload?: any) => void
 
 const handlers = new Map<string, Set<Handler>>()
 
@@ -11,6 +11,6 @@ export function on(name: string, fn: Handler): () => void {
   }
 }
 
-export function emit(name: string) {
-  handlers.get(name)?.forEach((fn) => fn())
+export function emit(name: string, payload?: any) {
+  handlers.get(name)?.forEach((fn) => fn(payload))
 }

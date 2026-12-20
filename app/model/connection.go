@@ -27,9 +27,17 @@ type SavedConnection struct {
 	UseKey       bool      `gorm:"column:use_key" json:"useKey"`
 	PrivateKey   string    `gorm:"column:private_key" json:"privateKey"` // PEM content
 	Passphrase   string    `gorm:"column:passphrase" json:"passphrase"`
+	UseAgent     bool      `gorm:"column:use_agent" json:"useAgent"`         // 使用本机 SSH Agent 中的密钥认证
+	AgentSocket  string    `gorm:"column:agent_socket" json:"agentSocket"`   // 自定义 Agent 套接字路径（可选）
+	Certificate  string    `gorm:"column:certificate" json:"certificate"`    // OpenSSH 用户证书内容（可选）
 	ForwardAgent bool      `gorm:"column:forward_agent" json:"forwardAgent"` // SSH agent forwarding
 	JumpID       uint      `gorm:"column:jump_id" json:"jumpId"`             // 跳板机连接 ID（0 = 直连）
 	KeyID        uint      `gorm:"column:key_id" json:"keyId"`               // 引用的密钥库密钥 ID（0 = 使用内联私钥）
+	ProxyType    string    `gorm:"column:proxy_type" json:"proxyType"`       // "" | socks5 | http
+	ProxyHost    string    `gorm:"column:proxy_host" json:"proxyHost"`
+	ProxyPort    int       `gorm:"column:proxy_port" json:"proxyPort"`
+	ProxyUser    string    `gorm:"column:proxy_user" json:"proxyUser"`
+	ProxyPass    string    `gorm:"column:proxy_pass" json:"proxyPass"`
 	DefaultDir   string    `gorm:"column:default_dir" json:"defaultDir"`
 	TLS          bool      `gorm:"column:tls" json:"tls"` // FTP explicit TLS
 	CreatedAt    time.Time `json:"createdAt"`
@@ -91,6 +99,9 @@ func (c *SavedConnection) BeforeSave(*gorm.DB) error {
 	if c.PrivateKey, err = secure.Encrypt(c.PrivateKey); err != nil {
 		return err
 	}
+	if c.ProxyPass, err = secure.Encrypt(c.ProxyPass); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -101,6 +112,7 @@ func (c *SavedConnection) AfterFind(*gorm.DB) error {
 	decryptField(&c.Password)
 	decryptField(&c.Passphrase)
 	decryptField(&c.PrivateKey)
+	decryptField(&c.ProxyPass)
 	return nil
 }
 

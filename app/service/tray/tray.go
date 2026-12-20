@@ -11,6 +11,7 @@
 package tray
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"spark/app/service/settings"
@@ -32,6 +33,12 @@ const (
 
 // tooltip / menu labels.
 const trayTooltip = "Spark 终端"
+
+// trayRef 保存当前托盘实例，供传输进度等动态更新悬停提示使用。
+var (
+	trayMu  sync.Mutex
+	trayRef *application.SystemTray
+)
 
 // quitting is set once a real shutdown has started. The WindowClosing hook must
 // not veto those closes, otherwise App.Quit's cleanup (which closes every
@@ -92,6 +99,9 @@ func installTray(app *application.App, win *application.WebviewWindow, icon []by
 	menu.Add("退出").OnClick(func(*application.Context) { Quit(app) })
 
 	tray := app.SystemTray.New()
+	trayMu.Lock()
+	trayRef = tray
+	trayMu.Unlock()
 	tray.SetTooltip(trayTooltip)
 	if len(icon) > 0 {
 		tray.SetIcon(icon)

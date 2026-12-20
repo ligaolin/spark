@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"spark/app/service/types"
 
@@ -36,10 +37,38 @@ type localSession struct {
 
 	mu     sync.Mutex
 	closed bool
+	// writeMu 只串行化输入写入，不阻塞状态查询（与 SSH 终端一致）
+	writeMu sync.Mutex
+
+	// 输出合批：16ms 窗口或攒满 64KB 再发一次事件，避免 dir /s 之类
+	// 高频输出引发前端事件风暴。
+	outMu     sync.Mutex
+	outBuf    []byte
+	outTimer  *time.Timer
+	outClosed bool
 }
+
+const (
+	localOutputFlushInterval = 16 * time.Millisecond
+	localOutputFlushSize     = 64 * 1024
+	// localMaxOutputBuffer 单会话待发送输出上限（超出时丢弃最旧一半）
+	localMaxOutputBuffer = 4 << 20
+)
 
 // ServiceName implements application.ServiceName.
 func (t *LocalTerminalService) ServiceName() string { return "LocalTerminalService" }
+
+// ShellOption 描述本机一个可用的 shell，供前端下拉选择。
+type ShellOption struct {
+	ID    string `json:"id"`    // 标识（pwsh / powershell / cmd / gitbash 或路径）
+	Label string `json:"label"` // 展示名称
+	Path  string `json:"path"`  // 可执行文件绝对路径（传给 Create 作为 shell）
+}
+
+// AvailableShells 探测本机可用的 shell 列表；第一项即平台默认 shell。
+func (t *LocalTerminalService) AvailableShells() []ShellOption {
+	return availableShells()
+}
 
 // Create spawns a local shell attached to a pseudo-terminal and returns a
 // new session id. shell 为空时使用平台默认 shell；可传 "powershell" 等覆盖。
@@ -93,11 +122,15 @@ func (t *LocalTerminalService) Write(id, data string) error {
 		return fmt.Errorf("会话 %q 不存在", id)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return errors.New("会话已关闭")
 	}
-	return writeAll(s.pty, []byte(data))
+	p := s.pty
+	s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return writeAll(p, []byte(data))
 }
 
 // Resize adjusts the local terminal size (rows x cols).
@@ -135,21 +168,75 @@ func resolveStartDir(dir string) string {
 	return platformHomeDir()
 }
 
-// readLoop 读取伪终端输出并转发给前端。
+// readLoop 读取伪终端输出并转发给前端（按 16ms / 64KB 合批发送）。
 func (t *LocalTerminalService) readLoop(s *localSession) {
 	buf := make([]byte, 8192)
 	for {
 		n, err := s.pty.Read(buf)
 		if n > 0 {
-			application.Get().Event.Emit("localTerminal:output", types.TerminalOutput{
-				SessionID: s.id,
-				Data:      string(buf[:n]),
-			})
+			s.enqueueOutput(buf[:n])
 		}
 		if err != nil {
+			s.flushOutput()
 			return
 		}
 	}
+}
+
+func (s *localSession) enqueueOutput(p []byte) {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	if s.outClosed {
+		return
+	}
+	s.outBuf = append(s.outBuf, p...)
+	if len(s.outBuf) > localMaxOutputBuffer {
+		keep := localMaxOutputBuffer / 2
+		copy(s.outBuf, s.outBuf[len(s.outBuf)-keep:])
+		s.outBuf = s.outBuf[:keep]
+	}
+	if len(s.outBuf) >= localOutputFlushSize {
+		s.flushOutputLocked()
+	} else if s.outTimer == nil {
+		s.outTimer = time.AfterFunc(localOutputFlushInterval, s.onOutputTimer)
+	}
+}
+
+func (s *localSession) onOutputTimer() {
+	s.outMu.Lock()
+	s.outTimer = nil
+	s.flushOutputLocked()
+	s.outMu.Unlock()
+}
+
+func (s *localSession) flushOutputLocked() {
+	if s.outTimer != nil {
+		s.outTimer.Stop()
+		s.outTimer = nil
+	}
+	if len(s.outBuf) == 0 {
+		return
+	}
+	data := string(s.outBuf)
+	s.outBuf = s.outBuf[:0]
+	application.Get().Event.Emit("localTerminal:output", types.TerminalOutput{
+		SessionID: s.id,
+		Data:      data,
+	})
+}
+
+func (s *localSession) flushOutput() {
+	s.outMu.Lock()
+	s.flushOutputLocked()
+	s.outMu.Unlock()
+}
+
+// closeOutput 标记输出结束并冲刷剩余数据，保证 exit 事件不抢在末尾数据之前。
+func (s *localSession) closeOutput() {
+	s.outMu.Lock()
+	s.outClosed = true
+	s.flushOutputLocked()
+	s.outMu.Unlock()
 }
 
 func (t *LocalTerminalService) watch(s *localSession) {
@@ -165,6 +252,7 @@ func (t *LocalTerminalService) watch(s *localSession) {
 		}
 		msg = err.Error()
 	}
+	s.closeOutput()
 	application.Get().Event.Emit("localTerminal:exit", types.TerminalExit{
 		SessionID: s.id,
 		Code:      code,

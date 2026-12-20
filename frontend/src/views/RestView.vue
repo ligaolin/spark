@@ -246,7 +246,7 @@
                                     </el-tag>
                                     <span class="response-duration">{{ response.duration }} ms</span>
                                     <span class="response-size">{{ formatSize(response.body?.length || 0) }}</span>
-                                    <el-button v-if="sseTimer || sseStopped" size="small" text
+                                    <el-button v-if="sseRunning || sseStopped" size="small" text
                                         :type="sseStopped ? 'info' : 'danger'"
                                         :title="sseStopped ? '流式数据接收已停止' : '停止接收流式数据'"
                                         :disabled="sseStopped"
@@ -301,7 +301,7 @@
                                         <template v-else-if="response">
                                             <div class="html-preview-wrap" v-if="isHtmlResponse && htmlPreview">
                                                 <iframe class="html-preview-iframe" :srcdoc="response.body"
-                                                    sandbox="allow-same-origin allow-scripts" />
+                                                    sandbox="allow-scripts" />
                                             </div>
                                             <div class="code-wrap" v-else>
                                                 <CodeEditor ref="respEditorRef" :key="'resp-' + responseSeq"
@@ -548,14 +548,16 @@ function onRequestResize(newSize: number) {
 
 // SSE streaming
 const sseContent = ref('')
-let sseTimer: ReturnType<typeof setInterval> | null = null
+let sseTimer: ReturnType<typeof setTimeout> | null = null
+const sseRunning = ref(false)
 const sseStopped = ref(false)
 
 function stopStreaming() {
     if (sseTimer) {
-        clearInterval(sseTimer)
+        clearTimeout(sseTimer)
         sseTimer = null
     }
+    sseRunning.value = false
     sseStopped.value = true
 }
 
@@ -1458,20 +1460,40 @@ async function send() {
             ElMessage.warning(resp.error)
         }
         if (resp.streaming && resp.streamId) {
-            if (sseTimer) clearInterval(sseTimer)
+            if (sseTimer) clearTimeout(sseTimer)
             sseStopped.value = false
-            sseTimer = setInterval(async () => {
+            sseRunning.value = true
+            const streamId = resp.streamId
+            // 攒批再合并进响应体：逐块 += 会让大响应退化成 O(n²) 字符串拷贝，
+            // 而且每次改动都会触发整个视图重渲染；这里最多每 100ms 合并一次。
+            const pending: string[] = []
+            let lastFlush = 0
+            const flush = (force = false) => {
+                if (!pending.length) return
+                const now = Date.now()
+                if (!force && now - lastFlush < 100) return
+                lastFlush = now
+                response.value!.body += pending.join('')
+                pending.length = 0
+                responseSeq.value++
+            }
+            const poll = async () => {
+                if (!sseRunning.value) return
                 try {
-                    const chunk = await RestService.ReadStreamChunks(resp.streamId!)
-                    if (chunk.data) {
-                        response.value!.body += chunk.data
-                        responseSeq.value++
-                    }
+                    const chunk = await RestService.ReadStreamChunks(streamId)
+                    if (chunk.data) pending.push(chunk.data)
                     if (chunk.done) {
+                        flush(true)
                         stopStreaming()
+                        return
                     }
-                } catch { }
-            }, 150)
+                    flush()
+                } catch {
+                    // 单次读取失败不终止流，下一轮继续
+                }
+                if (sseRunning.value) sseTimer = setTimeout(poll, 60)
+            }
+            sseTimer = setTimeout(poll, 30)
         }
     } catch (e: any) {
         recordHistory({ ...snapshot, status: 0, duration: 0, error: e?.message || String(e) })
@@ -1670,7 +1692,7 @@ async function wsDoConnect() {
     if (!url) { ElMessage.warning('请输入 WebSocket URL'); return }
     const headers = buildHeaders()
     try {
-        const result = await RestService.WSConnect({ url, headers })
+        const result = await RestService.WSConnect({ url, headers, insecure: current.value.insecure })
         if (result.error) { ElMessage.error(result.error); return }
         wsConnId.value = result.connId
         wsConnected.value = true
@@ -1764,9 +1786,15 @@ async function runStress(form: { concurrency: number; total: number; timeout: nu
             insecure: current.value.insecure,
         }
         const result = await RestService.StressTest(req)
+        if (result.error) {
+            ElMessage.error('压测失败: ' + result.error)
+            return
+        }
         stressResult.value = result
-        stressProgress.value.current = form.total
-        if (result.failure === 0) {
+        stressProgress.value.current = result.total
+        if (result.canceled) {
+            ElMessage.info(`已停止压测: 完成 ${result.total} 次（${result.success} 成功 / ${result.failure} 失败）`)
+        } else if (result.failure === 0) {
             ElMessage.success(`压测完成: ${result.total} 次全部成功, QPS ${result.qps}`)
         } else {
             ElMessage.warning(`压测完成: ${result.success} 成功 / ${result.failure} 失败, QPS ${result.qps}`)
@@ -1774,11 +1802,15 @@ async function runStress(form: { concurrency: number; total: number; timeout: nu
     } catch (e: any) {
         ElMessage.error('压测失败: ' + (e?.message || String(e)))
     } finally {
-        stopStress()
+        stopStress(false)
     }
 }
 
-function stopStress() {
+// stopStress(true) 表示用户主动停止：通知后端取消正在进行的压测
+function stopStress(notifyBackend = true) {
+    if (notifyBackend && stressRunning.value) {
+        RestService.StopStress().catch(() => undefined)
+    }
     stressRunning.value = false
     if (stressTimer) {
         clearInterval(stressTimer)

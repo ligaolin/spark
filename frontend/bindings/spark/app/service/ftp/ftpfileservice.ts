@@ -15,6 +15,20 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 import * as types$0 from "../types/models.js";
 
 /**
+ * CancelSearch 请求取消指定 searchId 的搜索（尽力而为，已返回的结果仍有效）。
+ */
+export function CancelSearch(searchID: string): $CancellablePromise<void> {
+    return $Call.ByID(4201706848, searchID);
+}
+
+/**
+ * CancelTransfer 取消指定任务的传输。
+ */
+export function CancelTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(241921631, taskID);
+}
+
+/**
  * Connect establishes an FTP (or explicit FTPS) session and logs in.
  * It returns the new session id.
  */
@@ -31,7 +45,8 @@ export function Copy(id: string, srcPath: string, dstPath: string, isDir: boolea
 
 /**
  * DirSize returns the total size of a remote directory tree. FTP has no
- * server-side size command, so the tree is listed recursively.
+ * server-side size command, so the tree is listed recursively on an
+ * independent connection (browsing stays responsive while it runs).
  */
 export function DirSize(id: string, remotePath: string): $CancellablePromise<types$0.DirSizeInfo> {
     return $Call.ByID(4190427444, id, remotePath);
@@ -50,8 +65,8 @@ export function Disconnect(id: string): $CancellablePromise<void> {
  * reliably used to stat a single path). Interrupted file transfers resume
  * from the local file size (REST).
  */
-export function Download(id: string, remotePath: string, localPath: string, isDir: boolean): $CancellablePromise<void> {
-    return $Call.ByID(3370054446, id, remotePath, localPath, isDir);
+export function Download(id: string, remotePath: string, localPath: string, isDir: boolean, taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(3370054446, id, remotePath, localPath, isDir, taskID);
 }
 
 /**
@@ -76,6 +91,14 @@ export function Mkdir(id: string, remotePath: string): $CancellablePromise<void>
 }
 
 /**
+ * PauseTransfer 暂停指定任务的传输（在当前读写循环处阻塞等待继续）。
+ * 返回 false 表示后端没有找到对应的活动任务（可能已结束）。
+ */
+export function PauseTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(643152435, taskID);
+}
+
+/**
  * ReadBinary reads a remote file and returns its content as base64 (used by
  * the image/PDF preview), capped at fileutil.MaxPreviewSize.
  */
@@ -89,6 +112,13 @@ export function ReadBinary(id: string, remotePath: string): $CancellablePromise<
  */
 export function ReadFile(id: string, remotePath: string): $CancellablePromise<string> {
     return $Call.ByID(3169044056, id, remotePath);
+}
+
+/**
+ * ReleaseTransfer 释放任务控制块。
+ */
+export function ReleaseTransfer(taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(166704948, taskID);
 }
 
 /**
@@ -114,6 +144,13 @@ export function Replace(id: string, dir: string, pattern: string, replacement: s
 }
 
 /**
+ * ResumeTransfer 继续被暂停的传输任务。
+ */
+export function ResumeTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(2981530402, taskID);
+}
+
+/**
  * Search walks a remote directory recursively and returns filename matches
  * (mode "name") or content matches (mode "content"). opts controls case
  * sensitivity and regex (content only).
@@ -123,11 +160,19 @@ export function Search(id: string, dir: string, pattern: string, mode: string, o
 }
 
 /**
+ * SearchStream 与 Search 相同，但可通过 CancelSearch(searchID) 取消。
+ * FTP 搜索不推送增量进度事件（结果在返回时一次性给出），仅用于支持取消。
+ */
+export function SearchStream(id: string, dir: string, pattern: string, mode: string, searchID: string, opts: types$0.SearchOptions): $CancellablePromise<types$0.SearchResult[] | null> {
+    return $Call.ByID(1823447158, id, dir, pattern, mode, searchID, opts);
+}
+
+/**
  * Upload copies a local file or directory (recursively) to the remote path.
  * Interrupted file transfers resume from the remote file size (REST).
  */
-export function Upload(id: string, localPath: string, remotePath: string): $CancellablePromise<void> {
-    return $Call.ByID(1868093435, id, localPath, remotePath);
+export function Upload(id: string, localPath: string, remotePath: string, taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(1868093435, id, localPath, remotePath, taskID);
 }
 
 /**

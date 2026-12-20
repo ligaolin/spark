@@ -37,6 +37,15 @@ export function Generate(name: string, keyType: string, bits: number, comment: s
 }
 
 /**
+ * GetPrivateKey returns the decrypted private key PEM of one managed key.
+ * Kept as a separate call so listing keys never ships private key material
+ * to the frontend.
+ */
+export function GetPrivateKey(id: number): $CancellablePromise<string> {
+    return $Call.ByID(2874094593, id);
+}
+
+/**
  * Import adds an existing private key (PEM, optionally passphrase-protected)
  * under a new name. The public key is derived from the private key.
  */
@@ -45,7 +54,8 @@ export function Import(name: string, privateKey: string, passphrase: string): $C
 }
 
 /**
- * List returns all managed keys, newest first.
+ * List returns all managed keys, newest first. Private key material is never
+ * included: it is loaded on demand via GetPrivateKey after the user confirms.
  */
 export function List(): $CancellablePromise<model$0.SSHKey[] | null> {
     return $Call.ByID(1682872073);

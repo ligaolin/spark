@@ -17,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"spark/app/service/fileutil"
 	"spark/app/service/settings"
 	"spark/app/service/sshlib"
+	"spark/app/service/transferctl"
 	"spark/app/service/types"
 
 	"github.com/jlaffaye/ftp"
@@ -32,11 +34,28 @@ import (
 type FTPFileService struct {
 	mu       sync.RWMutex
 	sessions map[string]*ftpSession
+	// searches 保存进行中的搜索，供 CancelSearch 置取消标记（key 为前端生成的 searchId）
+	searches sync.Map
+}
+
+// ftpSearchState 是一次 FTP 搜索的取消标记，由前端 searchId 关联。
+type ftpSearchState struct {
+	cancel atomic.Bool
 }
 
 type ftpSession struct {
 	id   string
 	conn *ftp.ServerConn
+
+	// 建连参数：上传/下载/复制会在独立连接上进行，避免长时间占用
+	// 浏览用的控制连接锁（暂停或大文件传输时列表/统计仍可正常响应）。
+	addr       string
+	host       string
+	username   string
+	password   string
+	useTLS     bool
+	insecure   bool
+	defaultDir string
 
 	// mu 串行化对 FTP 控制连接的所有操作：jlaffaye/ftp 的 ServerConn 不是并发
 	// 安全的，保活 NOOP 与列表/传输并发读写同一个 bufio 会崩溃（slice bounds
@@ -45,10 +64,58 @@ type ftpSession struct {
 	stopKA chan struct{}
 	kaOnce sync.Once
 	kaWg   sync.WaitGroup
+
+	// ctls 记录本会话上进行中的可暂停传输：断开会话时先取消它们，
+	// 否则暂停中的传输会一直阻塞在传输协程里。
+	ctlMu sync.Mutex
+	ctls  map[*transferctl.Control]struct{}
+}
+
+// trackCtl 登记一个传输控制块，返回注销函数。
+func (sess *ftpSession) trackCtl(c *transferctl.Control) func() {
+	if c == nil {
+		return func() {}
+	}
+	sess.ctlMu.Lock()
+	if sess.ctls == nil {
+		sess.ctls = make(map[*transferctl.Control]struct{})
+	}
+	sess.ctls[c] = struct{}{}
+	sess.ctlMu.Unlock()
+	return func() {
+		sess.ctlMu.Lock()
+		delete(sess.ctls, c)
+		sess.ctlMu.Unlock()
+	}
+}
+
+// cancelCtls 取消本会话所有进行中的传输（让阻塞在 sess.mu 上的断开流程得以继续）。
+func (sess *ftpSession) cancelCtls() {
+	sess.ctlMu.Lock()
+	for c := range sess.ctls {
+		c.Cancel()
+	}
+	sess.ctlMu.Unlock()
 }
 
 // ServiceName implements application.ServiceName.
 func (s *FTPFileService) ServiceName() string { return "FTPFileService" }
+
+// transferRegistry 跟踪可暂停/取消的上传下载任务（按前端传入的 taskID）。
+var transferRegistry = transferctl.NewRegistry()
+
+// PauseTransfer 暂停指定任务的传输（在当前读写循环处阻塞等待继续）。
+// 返回 false 表示后端没有找到对应的活动任务（可能已结束）。
+func (s *FTPFileService) PauseTransfer(taskID string) bool { return transferRegistry.Pause(taskID) }
+
+// ResumeTransfer 继续被暂停的传输任务。
+func (s *FTPFileService) ResumeTransfer(taskID string) bool { return transferRegistry.Resume(taskID) }
+
+// CancelTransfer 取消指定任务的传输。
+func (s *FTPFileService) CancelTransfer(taskID string) bool { return transferRegistry.Cancel(taskID) }
+
+// ReleaseTransfer 释放任务控制块。
+func (s *FTPFileService) ReleaseTransfer(taskID string) { transferRegistry.Release(taskID) }
 
 // Connect establishes an FTP (or explicit FTPS) session and logs in.
 // It returns the new session id.
@@ -61,27 +128,9 @@ func (s *FTPFileService) Connect(opts types.ConnectOptions) (string, error) {
 	}
 	addr := net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port))
 
-	var conn *ftp.ServerConn
-	var err error
-	if opts.TLS {
-		tlsConf := &tls.Config{
-			InsecureSkipVerify: opts.Insecure,
-			ServerName:         opts.Host,
-		}
-		conn, err = ftp.Dial(addr,
-			ftp.DialWithTimeout(15*time.Second),
-			ftp.DialWithExplicitTLS(tlsConf),
-		)
-	} else {
-		conn, err = ftp.Dial(addr, ftp.DialWithTimeout(15*time.Second))
-	}
+	conn, err := dialFTP(addr, opts.Host, opts.Username, opts.Password, opts.TLS, opts.Insecure)
 	if err != nil {
-		return "", fmt.Errorf("FTP 连接失败: %w", err)
-	}
-
-	if err := conn.Login(opts.Username, opts.Password); err != nil {
-		_ = conn.Quit()
-		return "", fmt.Errorf("FTP 登录失败: %w", err)
+		return "", err
 	}
 
 	id := opts.SessionID
@@ -89,7 +138,11 @@ func (s *FTPFileService) Connect(opts types.ConnectOptions) (string, error) {
 		id = types.NewID()
 	}
 
-	sess := &ftpSession{id: id, conn: conn, stopKA: make(chan struct{})}
+	sess := &ftpSession{
+		id: id, conn: conn, stopKA: make(chan struct{}),
+		addr: addr, host: opts.Host, username: opts.Username, password: opts.Password,
+		useTLS: opts.TLS, insecure: opts.Insecure, defaultDir: opts.DefaultDir,
+	}
 
 	s.ensure()
 	s.mu.Lock()
@@ -114,7 +167,9 @@ func (s *FTPFileService) Connect(opts types.ConnectOptions) (string, error) {
 					Type:      "ftp",
 					Reason:    "连接已断开",
 				})
-				_ = s.Disconnect(id)
+				// Disconnect 会等待 kaWg（含当前保活协程）退出，必须异步调用，
+				// 否则保活协程等待自己退出导致死锁，控制连接永远不关闭。
+				go func() { _ = s.Disconnect(id) }()
 			})
 		}()
 	}
@@ -123,6 +178,45 @@ func (s *FTPFileService) Connect(opts types.ConnectOptions) (string, error) {
 		_ = conn.ChangeDir(opts.DefaultDir) // best effort
 	}
 	return id, nil
+}
+
+// dialFTP 建立并登录一条 FTP 控制连接（可选显式 FTPS）。
+func dialFTP(addr, host, user, pass string, useTLS, insecure bool) (*ftp.ServerConn, error) {
+	var conn *ftp.ServerConn
+	var err error
+	if useTLS {
+		tlsConf := &tls.Config{
+			InsecureSkipVerify: insecure,
+			ServerName:         host,
+		}
+		conn, err = ftp.Dial(addr,
+			ftp.DialWithTimeout(15*time.Second),
+			ftp.DialWithExplicitTLS(tlsConf),
+		)
+	} else {
+		conn, err = ftp.Dial(addr, ftp.DialWithTimeout(15*time.Second))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("FTP 连接失败: %w", err)
+	}
+	if err := conn.Login(user, pass); err != nil {
+		_ = conn.Quit()
+		return nil, fmt.Errorf("FTP 登录失败: %w", err)
+	}
+	return conn, nil
+}
+
+// openTransferConn 为一次传输操作新建独立 FTP 连接并切到会话默认目录。
+// 传输不持有 sess.mu，暂停/大文件读写不会阻塞目录浏览或断开会话。
+func (sess *ftpSession) openTransferConn() (*ftp.ServerConn, error) {
+	conn, err := dialFTP(sess.addr, sess.host, sess.username, sess.password, sess.useTLS, sess.insecure)
+	if err != nil {
+		return nil, err
+	}
+	if sess.defaultDir != "" {
+		_ = conn.ChangeDir(sess.defaultDir) // best effort
+	}
+	return conn, nil
 }
 
 // Disconnect closes an FTP session.
@@ -138,6 +232,8 @@ func (s *FTPFileService) Disconnect(id string) error {
 	}
 	sess.kaOnce.Do(func() { close(sess.stopKA) })
 	sess.kaWg.Wait()
+	// 取消进行中 / 暂停中的传输，避免它们占着 sess.mu 让 Quit 永远等下去
+	sess.cancelCtls()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.conn.Quit()
@@ -190,6 +286,8 @@ func (s *FTPFileService) List(id, remotePath string) ([]types.FileEntry, error) 
 			LinkTarget: e.Target,
 		})
 	}
+	// 目录在前、文件在后，同类按名称自然排序（与本地面板、编辑器目录树一致）
+	fileutil.SortEntries(out)
 	return out, nil
 }
 
@@ -233,20 +331,35 @@ func (s *FTPFileService) Remove(id, remotePath string, isDir bool) error {
 // (mode "name") or content matches (mode "content"). opts controls case
 // sensitivity and regex (content only).
 func (s *FTPFileService) Search(id, dir, pattern, mode string, opts types.SearchOptions) ([]types.SearchResult, error) {
+	return s.search(id, dir, pattern, mode, "", opts)
+}
+
+// SearchStream 与 Search 相同，但可通过 CancelSearch(searchID) 取消。
+// FTP 搜索不推送增量进度事件（结果在返回时一次性给出），仅用于支持取消。
+func (s *FTPFileService) SearchStream(id, dir, pattern, mode, searchID string, opts types.SearchOptions) ([]types.SearchResult, error) {
+	return s.search(id, dir, pattern, mode, searchID, opts)
+}
+
+// CancelSearch 请求取消指定 searchId 的搜索（尽力而为，已返回的结果仍有效）。
+func (s *FTPFileService) CancelSearch(searchID string) {
+	if searchID == "" {
+		return
+	}
+	if v, ok := s.searches.Load(searchID); ok {
+		if st, ok := v.(*ftpSearchState); ok {
+			st.cancel.Store(true)
+		}
+	}
+}
+
+func (s *FTPFileService) search(id, dir, pattern, mode, searchID string, opts types.SearchOptions) ([]types.SearchResult, error) {
 	sess, err := s.get(id)
 	if err != nil {
 		return nil, err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return nil, errors.New("请输入搜索关键字")
-	}
-	if dir == "" {
-		if dir, err = sess.conn.CurrentDir(); err != nil {
-			return nil, err
-		}
 	}
 	contentMode := strings.EqualFold(mode, "content")
 	if contentMode {
@@ -255,18 +368,36 @@ func (s *FTPFileService) Search(id, dir, pattern, mode string, opts types.Search
 		}
 	}
 	excludes := fileutil.CompileExcludes(opts.Exclude)
+	st := &ftpSearchState{}
+	if searchID != "" {
+		s.searches.Store(searchID, st)
+		defer s.searches.Delete(searchID)
+	}
+
+	// 搜索用独立连接，不持有浏览控制连接的锁：搜索期间目录浏览、重命名、
+	// 断开会话都不受影响。
+	conn, err := sess.openTransferConn()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Quit() }()
+	if dir == "" {
+		if dir, err = conn.CurrentDir(); err != nil {
+			return nil, err
+		}
+	}
 	results := make([]types.SearchResult, 0, 64)
-	w := sess.conn.Walk(dir)
+	w := conn.Walk(dir)
 	for w.Next() {
+		if st.cancel.Load() || len(results) >= fileutil.MaxSearchResults {
+			break
+		}
 		if w.Err() != nil {
 			continue
 		}
 		p := w.Path()
 		if p == dir {
 			continue // 跳过根目录本身
-		}
-		if len(results) >= fileutil.MaxSearchResults {
-			break
 		}
 		entry := w.Stat()
 		name := path.Base(p)
@@ -291,7 +422,7 @@ func (s *FTPFileService) Search(id, dir, pattern, mode string, opts types.Search
 			if entry.Size == 0 || entry.Size > fileutil.MaxContentSearchSize {
 				continue
 			}
-			rc, rerr := sess.conn.Retr(p)
+			rc, rerr := conn.Retr(p)
 			if rerr != nil {
 				continue
 			}
@@ -326,27 +457,34 @@ func (s *FTPFileService) Search(id, dir, pattern, mode string, opts types.Search
 }
 
 // DirSize returns the total size of a remote directory tree. FTP has no
-// server-side size command, so the tree is listed recursively.
+// server-side size command, so the tree is listed recursively on an
+// independent connection (browsing stays responsive while it runs).
 func (s *FTPFileService) DirSize(id, remotePath string) (types.DirSizeInfo, error) {
 	sess, err := s.get(id)
 	if err != nil {
 		return types.DirSizeInfo{}, err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	conn, err := sess.openTransferConn()
+	if err != nil {
+		return types.DirSizeInfo{}, err
+	}
+	defer func() { _ = conn.Quit() }()
 	if remotePath == "" {
-		if remotePath, err = sess.conn.CurrentDir(); err != nil {
+		if remotePath, err = conn.CurrentDir(); err != nil {
 			return types.DirSizeInfo{}, err
 		}
 	}
 	info := types.DirSizeInfo{}
 	var walk func(dir string)
 	walk = func(dir string) {
-		entries, lerr := sess.conn.List(dir)
+		entries, lerr := conn.List(dir)
 		if lerr != nil {
 			return
 		}
 		for _, e := range entries {
+			if e.Name == "." || e.Name == ".." {
+				continue // 部分服务器的 LIST 会返回 . 和 ..，避免无限递归
+			}
 			switch e.Type {
 			case ftp.EntryTypeFolder:
 				walk(joinRemote(dir, e.Name))
@@ -354,7 +492,7 @@ func (s *FTPFileService) DirSize(id, remotePath string) (types.DirSizeInfo, erro
 				info.Files++
 				if e.Size > 0 {
 					info.Size += int64(e.Size)
-				} else if sz, szErr := sess.conn.FileSize(joinRemote(dir, e.Name)); szErr == nil && sz > 0 {
+				} else if sz, szErr := conn.FileSize(joinRemote(dir, e.Name)); szErr == nil && sz > 0 {
 					info.Size += sz
 				}
 			}
@@ -371,8 +509,6 @@ func (s *FTPFileService) Replace(id, dir, pattern, replacement, mode string, opt
 	if err != nil {
 		return types.ReplaceResult{}, err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return types.ReplaceResult{}, errors.New("请输入搜索关键字")
@@ -383,14 +519,20 @@ func (s *FTPFileService) Replace(id, dir, pattern, replacement, mode string, opt
 	if err := fileutil.ValidateContentPattern(pattern, opts.CaseSensitive, opts.UseRegex); err != nil {
 		return types.ReplaceResult{}, err
 	}
+	// 替换逐文件下载/回写，耗时可能很长：用独立连接执行，不占用浏览控制连接
+	conn, err := sess.openTransferConn()
+	if err != nil {
+		return types.ReplaceResult{}, err
+	}
+	defer func() { _ = conn.Quit() }()
 	if dir == "" {
-		if dir, err = sess.conn.CurrentDir(); err != nil {
+		if dir, err = conn.CurrentDir(); err != nil {
 			return types.ReplaceResult{}, err
 		}
 	}
 	excludes := fileutil.CompileExcludes(opts.Exclude)
 	res := types.ReplaceResult{}
-	w := sess.conn.Walk(dir)
+	w := conn.Walk(dir)
 	for w.Next() {
 		if w.Err() != nil {
 			continue
@@ -413,7 +555,7 @@ func (s *FTPFileService) Replace(id, dir, pattern, replacement, mode string, opt
 		if entry.Size == 0 || entry.Size > fileutil.MaxContentSearchSize {
 			continue
 		}
-		rc, rerr := sess.conn.Retr(p)
+		rc, rerr := conn.Retr(p)
 		if rerr != nil {
 			continue
 		}
@@ -429,7 +571,7 @@ func (s *FTPFileService) Replace(id, dir, pattern, replacement, mode string, opt
 		if n == 0 {
 			continue
 		}
-		if werr := sess.conn.Stor(p, strings.NewReader(string(out))); werr != nil {
+		if werr := conn.Stor(p, strings.NewReader(string(out))); werr != nil {
 			return types.ReplaceResult{}, ftpErrHint(werr)
 		}
 		res.Files++
@@ -502,13 +644,24 @@ func (s *FTPFileService) WriteFile(id, remotePath, content string) error {
 
 // Upload copies a local file or directory (recursively) to the remote path.
 // Interrupted file transfers resume from the remote file size (REST).
-func (s *FTPFileService) Upload(id, localPath, remotePath string) error {
+func (s *FTPFileService) Upload(id, localPath, remotePath, taskID string) error {
 	sess, err := s.get(id)
 	if err != nil {
 		return err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	transferctl.RefreshSpeedLimit()
+	ctl := transferRegistry.Register(taskID)
+	untrackCtl := sess.trackCtl(ctl)
+	defer untrackCtl()
+	if err := ctl.Wait(); err != nil {
+		return err
+	}
+	// 传输使用独立连接，避免长时间持有 sess.mu 冻结整个 FTP 会话
+	conn, err := sess.openTransferConn()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Quit() }()
 	fi, err := os.Stat(localPath)
 	if err != nil {
 		return err
@@ -521,10 +674,11 @@ func (s *FTPFileService) Upload(id, localPath, remotePath string) error {
 			op:    "upload",
 			name:  path.Base(remotePath),
 			total: plan.total,
+			ctl:   ctl,
 		}
-		return ftpErrHint(s.uploadDir(sess.conn, id, localPath, remotePath, counter, plan))
+		return ftpErrHint(s.uploadDir(conn, id, localPath, remotePath, counter, plan))
 	}
-	return ftpErrHint(s.uploadFile(sess.conn, id, localPath, remotePath, nil))
+	return ftpErrHint(s.uploadFile(conn, id, localPath, remotePath, nil, ctl))
 }
 
 // Copy copies a remote file or directory (recursively) to a new remote path.
@@ -533,26 +687,39 @@ func (s *FTPFileService) Copy(id, srcPath, dstPath string, isDir bool) error {
 	if err != nil {
 		return err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	transferctl.RefreshSpeedLimit()
+	// 复制同样使用独立连接，不占用浏览用的控制连接锁。
+	// 读、写各开一条连接：FTP 同一控制连接上不能同时挂着 RETR 的数据流又发
+	// STOR，否则 STOR 会读到 RETR 残留的 226 响应而报错；用两条连接就能边读边写，
+	// 不需要先落本地临时文件（避免大文件占用等量磁盘和双倍 IO）。
+	dstConn, err := sess.openTransferConn()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dstConn.Quit() }()
+	srcConn, err := sess.openTransferConn()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcConn.Quit() }()
 	total := int64(0)
 	if isDir {
-		total = scanRemoteTree(sess.conn, srcPath).total
-	} else if sz, szErr := sess.conn.FileSize(srcPath); szErr == nil && sz > 0 {
+		total = scanRemoteTree(srcConn, srcPath).total
+	} else if sz, szErr := srcConn.FileSize(srcPath); szErr == nil && sz > 0 {
 		total = sz
 	}
 	counter := &transferCounter{id: id, op: "copy", name: path.Base(dstPath), total: total}
-	return ftpErrHint(copyFTP(sess.conn, srcPath, dstPath, isDir, counter))
+	return ftpErrHint(copyFTP(srcConn, dstConn, srcPath, dstPath, isDir, counter))
 }
 
-func copyFTP(conn *ftp.ServerConn, src, dst string, isDir bool, counter *transferCounter) error {
+func copyFTP(srcConn, dstConn *ftp.ServerConn, src, dst string, isDir bool, counter *transferCounter) error {
 	if !isDir {
-		return copyFTPFile(conn, src, dst, counter)
+		return copyFTPFile(srcConn, dstConn, src, dst, counter)
 	}
-	if err := ensureRemoteDir(conn, dst); err != nil {
+	if err := ensureRemoteDir(dstConn, dst); err != nil {
 		return err
 	}
-	entries, err := conn.List(src)
+	entries, err := srcConn.List(src)
 	if err != nil {
 		return err
 	}
@@ -560,48 +727,31 @@ func copyFTP(conn *ftp.ServerConn, src, dst string, isDir bool, counter *transfe
 		sp := joinRemote(src, e.Name)
 		dp := joinRemote(dst, e.Name)
 		if e.Type == ftp.EntryTypeFolder {
-			if err := copyFTP(conn, sp, dp, true, counter); err != nil {
+			if err := copyFTP(srcConn, dstConn, sp, dp, true, counter); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := copyFTPFile(conn, sp, dp, counter); err != nil {
+		if err := copyFTPFile(srcConn, dstConn, sp, dp, counter); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// copyFTPFile 复制单个文件。FTP 同一控制连接上不能同时挂着 RETR 的数据流又
-// 发 STOR，否则 STOR 会读到 RETR 残留的 226 响应而报错；所以先完整取回到
-// 本地临时文件并消费完 226，再发起上传。进度按 RETR 读取的字节数上报。
-func copyFTPFile(conn *ftp.ServerConn, src, dst string, counter *transferCounter) error {
-	tmp, err := os.CreateTemp("", "spark-ftp-copy-*")
+// copyFTPFile 用两条独立连接边 RETR 边 STOR 流式复制单个文件，
+// 进度按读取的字节数上报。
+func copyFTPFile(srcConn, dstConn *ftp.ServerConn, src, dst string, counter *transferCounter) error {
+	rc, err := srcConn.Retr(src)
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
-	defer func() {
-		tmp.Close()
-		os.Remove(name)
-	}()
-
-	rc, err := conn.Retr(src)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(tmp, &progressReader{r: rc, c: counter})
+	storErr := dstConn.Stor(dst, &progressReader{r: rc, c: counter})
 	closeErr := rc.Close()
-	if copyErr != nil {
-		return copyErr
+	if storErr != nil {
+		return storErr
 	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	return conn.Stor(dst, tmp)
+	return closeErr
 }
 
 // uploadDir uploads a directory tree. All files in the tree share one counter
@@ -620,6 +770,9 @@ func (s *FTPFileService) uploadDir(conn *ftp.ServerConn, id, localDir, remoteDir
 		return err
 	}
 	for _, e := range entries {
+		if err := counter.wait(); err != nil {
+			return err
+		}
 		lp := filepath.Join(localDir, e.Name())
 		rp := joinRemote(remoteDir, e.Name())
 		if e.IsDir() {
@@ -627,7 +780,7 @@ func (s *FTPFileService) uploadDir(conn *ftp.ServerConn, id, localDir, remoteDir
 				return err
 			}
 		} else {
-			if err := s.uploadFile(conn, id, lp, rp, counter); err != nil {
+			if err := s.uploadFile(conn, id, lp, rp, counter, counter.ctl); err != nil {
 				return err
 			}
 		}
@@ -637,7 +790,7 @@ func (s *FTPFileService) uploadDir(conn *ftp.ServerConn, id, localDir, remoteDir
 
 // uploadFile uploads one file. A nil counter means a standalone transfer
 // (progress is reported per file); directory transfers pass a shared counter.
-func (s *FTPFileService) uploadFile(conn *ftp.ServerConn, id, localPath, remotePath string, counter *transferCounter) error {
+func (s *FTPFileService) uploadFile(conn *ftp.ServerConn, id, localPath, remotePath string, counter *transferCounter, ctl *transferctl.Control) error {
 	local, err := os.Open(localPath)
 	if err != nil {
 		return err
@@ -652,17 +805,38 @@ func (s *FTPFileService) uploadFile(conn *ftp.ServerConn, id, localPath, remoteP
 	}
 
 	total := int64(0)
+	var localMtime time.Time
 	if st, err := local.Stat(); err == nil {
 		total = st.Size()
+		localMtime = st.ModTime()
 	}
 	if counter == nil {
-		counter = &transferCounter{id: id, op: "upload", name: path.Base(remotePath), total: total}
+		counter = &transferCounter{id: id, op: "upload", name: path.Base(remotePath), total: total, ctl: ctl}
+	} else if counter.ctl == nil {
+		counter.ctl = ctl
+	}
+	if err := counter.wait(); err != nil {
+		return err
 	}
 
-	// 断点续传：远端已有部分内容且小于本地大小，则从该偏移继续
+	// 断点续传：只有远端已有内容不早于本地文件（属于本次上传的未完成
+	// 部分）才续传或跳过；否则直接覆盖重传，避免旧文件尾部拼接导致损坏。
+	// 服务器不支持 MDTM 获取时间时保守地整文件重传。
 	offset := int64(0)
-	if sz, err := conn.FileSize(remotePath); err == nil && sz > 0 && sz < total {
-		offset = sz
+	if sz, err := conn.FileSize(remotePath); err == nil && sz > 0 && sz <= total {
+		remoteReady := false
+		if mt, terr := conn.GetTime(remotePath); terr == nil {
+			remoteReady = !mt.Before(localMtime)
+		}
+		switch {
+		case total > 0 && sz == total:
+			if remoteReady {
+				counter.add(int(total))
+				return s.verifyTransferred(conn, remotePath, localPath)
+			}
+		case sz < total && remoteReady:
+			offset = sz
+		}
 	}
 
 	pr := &progressReader{r: local, c: counter}
@@ -674,7 +848,10 @@ func (s *FTPFileService) uploadFile(conn *ftp.ServerConn, id, localPath, remoteP
 		// 否则会把文件头重复写进远端，续传后内容错乱。
 		if _, serr := local.Seek(offset, io.SeekStart); serr != nil {
 			counter.done -= offset
-			return conn.Stor(remotePath, pr)
+			if err := conn.Stor(remotePath, pr); err != nil {
+				return err
+			}
+			return s.verifyTransferred(conn, remotePath, localPath)
 		}
 		// StorFrom 需要服务器支持 REST STREAM，失败则退回整文件上传
 		if err := conn.StorFrom(remotePath, pr, uint64(offset)); err != nil {
@@ -682,36 +859,54 @@ func (s *FTPFileService) uploadFile(conn *ftp.ServerConn, id, localPath, remoteP
 				return err
 			}
 			counter.done -= offset
-			return conn.Stor(remotePath, pr)
+			if err := conn.Stor(remotePath, pr); err != nil {
+				return err
+			}
+			return s.verifyTransferred(conn, remotePath, localPath)
 		}
-		return nil
+		return s.verifyTransferred(conn, remotePath, localPath)
 	}
-	return conn.Stor(remotePath, pr)
+	if err := conn.Stor(remotePath, pr); err != nil {
+		return err
+	}
+	return s.verifyTransferred(conn, remotePath, localPath)
 }
 
 // Download copies a remote file or directory (recursively) to the local path.
 // isDir tells the service the remote path is a directory (FTP LIST cannot be
 // reliably used to stat a single path). Interrupted file transfers resume
 // from the local file size (REST).
-func (s *FTPFileService) Download(id, remotePath, localPath string, isDir bool) error {
+func (s *FTPFileService) Download(id, remotePath, localPath string, isDir bool, taskID string) error {
 	sess, err := s.get(id)
 	if err != nil {
 		return err
 	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	transferctl.RefreshSpeedLimit()
+	ctl := transferRegistry.Register(taskID)
+	untrackCtl := sess.trackCtl(ctl)
+	defer untrackCtl()
+	if err := ctl.Wait(); err != nil {
+		return err
+	}
+	// 传输使用独立连接，避免长时间持有 sess.mu 冻结整个 FTP 会话
+	conn, err := sess.openTransferConn()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Quit() }()
 	if isDir {
 		// 一次遍历同时得到总大小和各级目录列表，下载时不再重复列目录
-		plan := scanRemoteTree(sess.conn, remotePath)
+		plan := scanRemoteTree(conn, remotePath)
 		counter := &transferCounter{
 			id:    id,
 			op:    "download",
 			name:  path.Base(remotePath),
 			total: plan.total,
+			ctl:   ctl,
 		}
-		return ftpErrHint(s.downloadDir(sess.conn, id, remotePath, localPath, counter, plan))
+		return ftpErrHint(s.downloadDir(conn, id, remotePath, localPath, counter, plan))
 	}
-	return ftpErrHint(s.downloadFile(sess.conn, id, remotePath, localPath, nil))
+	return ftpErrHint(s.downloadFile(conn, id, remotePath, localPath, nil, ctl))
 }
 
 func (s *FTPFileService) downloadDir(conn *ftp.ServerConn, id, remoteDir, localDir string, counter *transferCounter, plan *remotePlan) error {
@@ -727,6 +922,9 @@ func (s *FTPFileService) downloadDir(conn *ftp.ServerConn, id, remoteDir, localD
 		return err
 	}
 	for _, e := range entries {
+		if err := counter.wait(); err != nil {
+			return err
+		}
 		rp := joinRemote(remoteDir, e.Name)
 		lp := filepath.Join(localDir, e.Name)
 		if e.Type == ftp.EntryTypeFolder {
@@ -734,7 +932,7 @@ func (s *FTPFileService) downloadDir(conn *ftp.ServerConn, id, remoteDir, localD
 				return err
 			}
 		} else if e.Type == ftp.EntryTypeFile {
-			if err := s.downloadFile(conn, id, rp, lp, counter); err != nil {
+			if err := s.downloadFile(conn, id, rp, lp, counter, counter.ctl); err != nil {
 				return err
 			}
 		}
@@ -744,7 +942,7 @@ func (s *FTPFileService) downloadDir(conn *ftp.ServerConn, id, remoteDir, localD
 
 // downloadFile downloads one file. A nil counter means a standalone transfer;
 // directory transfers pass a shared counter with the tree's grand total.
-func (s *FTPFileService) downloadFile(conn *ftp.ServerConn, id, remotePath, localPath string, counter *transferCounter) error {
+func (s *FTPFileService) downloadFile(conn *ftp.ServerConn, id, remotePath, localPath string, counter *transferCounter, ctl *transferctl.Control) error {
 	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return err
 	}
@@ -754,17 +952,32 @@ func (s *FTPFileService) downloadFile(conn *ftp.ServerConn, id, remotePath, loca
 		total = sz
 	}
 	if counter == nil {
-		counter = &transferCounter{id: id, op: "download", name: path.Base(remotePath), total: total}
+		counter = &transferCounter{id: id, op: "download", name: path.Base(remotePath), total: total, ctl: ctl}
+	} else if counter.ctl == nil {
+		counter.ctl = ctl
+	}
+	if err := counter.wait(); err != nil {
+		return err
 	}
 
-	// 断点续传：本地已有部分内容，则从该偏移继续
+	// 断点续传：本地已有内容必须不早于远端文件（是本次下载留下的未完成
+	// 副本）才续传或跳过；本地副本更旧说明远端已更新，覆盖重传。
+	// 服务器不支持 MDTM 获取时间时保守地整文件重下。
 	offset := int64(0)
-	if li, err := os.Stat(localPath); err == nil && li.Size() > 0 && li.Size() < total {
-		offset = li.Size()
-	}
-	if offset >= total && total > 0 {
-		counter.add(int(total)) // 已完成，计入总进度
-		return nil
+	if li, err := os.Stat(localPath); err == nil && !li.IsDir() && total > 0 && li.Size() <= total {
+		localReady := false
+		if mt, terr := conn.GetTime(remotePath); terr == nil {
+			localReady = !li.ModTime().Before(mt)
+		}
+		switch {
+		case li.Size() == total:
+			if localReady {
+				counter.add(int(total)) // 已完成，计入总进度
+				return s.verifyTransferred(conn, remotePath, localPath)
+			}
+		case li.Size() > 0 && localReady:
+			offset = li.Size()
+		}
 	}
 
 	var rc io.ReadCloser
@@ -800,8 +1013,45 @@ func (s *FTPFileService) downloadFile(conn *ftp.ServerConn, id, remotePath, loca
 		counter.add(int(offset))
 	}
 
-	_, err = io.Copy(local, &progressReader{r: rc, c: counter})
-	return err
+	if _, err = io.Copy(local, &progressReader{r: rc, c: counter}); err != nil {
+		return err
+	}
+	// 先结束数据连接并关闭本地句柄，再在同一控制连接上做校验读取
+	_ = rc.Close()
+	if err := local.Close(); err != nil {
+		return err
+	}
+	return s.verifyTransferred(conn, remotePath, localPath)
+}
+
+// verifyTransferChecksum 是否开启传输完成后的 SHA-256 校验（默认关闭）。
+func verifyTransferChecksum() bool {
+	return settings.GetString(settings.KeyTransferVerifySHA256, "0") == "1"
+}
+
+// verifyTransferred 在开启校验时比对本地与远端文件的 SHA-256。
+func (s *FTPFileService) verifyTransferred(conn *ftp.ServerConn, remotePath, localPath string) error {
+	if !verifyTransferChecksum() {
+		return nil
+	}
+	localHash, err := fileutil.FileSHA256(localPath)
+	if err != nil {
+		return fmt.Errorf("计算本地文件 SHA-256 失败: %w", err)
+	}
+	rc, err := conn.Retr(remotePath)
+	if err != nil {
+		return fmt.Errorf("读取远端文件校验失败: %w", ftpErrHint(err))
+	}
+	remoteHash, rerr := fileutil.ReaderSHA256(rc)
+	_ = rc.Close()
+	if rerr != nil {
+		return fmt.Errorf("计算远端文件 SHA-256 失败: %w", rerr)
+	}
+	if !strings.EqualFold(localHash, remoteHash) {
+		return fmt.Errorf("SHA-256 校验失败：%s（本地 %s…，远端 %s…）",
+			path.Base(remotePath), localHash[:12], remoteHash[:12])
+	}
+	return nil
 }
 
 func joinRemote(dir, name string) string {
@@ -894,6 +1144,16 @@ type transferCounter struct {
 	total int64
 	done  int64
 	last  time.Time
+	// ctl 非空时用于暂停 / 取消检查（nil 表示普通内部传输，不可暂停）
+	ctl *transferctl.Control
+}
+
+// wait 在任务暂停时阻塞，取消时返回 transferctl.ErrCanceled。
+func (c *transferCounter) wait() error {
+	if c.ctl == nil {
+		return nil
+	}
+	return c.ctl.Wait()
 }
 
 func (c *transferCounter) add(n int) {
@@ -921,8 +1181,14 @@ type progressReader struct {
 }
 
 func (p *progressReader) Read(buf []byte) (int, error) {
+	if err := p.c.wait(); err != nil {
+		return 0, err
+	}
 	n, err := p.r.Read(buf)
 	if n > 0 {
+		if terr := transferctl.ThrottleBytesCtl(n, p.c.ctl); terr != nil {
+			return 0, terr
+		}
 		p.c.add(n)
 	}
 	return n, err

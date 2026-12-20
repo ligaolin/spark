@@ -168,6 +168,8 @@ interface OpenFile {
     kind: 'text' | 'md'
     original: string
     dirty: boolean
+    // 打开 / 上次保存时的远程文件修改时间，用于保存前检测并发修改
+    modTime?: string
 }
 
 const props = defineProps<{
@@ -1034,8 +1036,17 @@ async function openFile(file: { path: string; name: string }, lineNo?: number) {
     loadingFile.value = true
     try {
         const content = await props.backend.readFile(file.path)
+        const st = await props.backend.stat?.(file.path).catch(() => null)
         if (!openFiles.value.some((f) => f.key === key)) {
-            const f: OpenFile = { key, path: file.path, name: file.name, kind, original: content, dirty: false }
+            const f: OpenFile = {
+                key,
+                path: file.path,
+                name: file.name,
+                kind,
+                original: content,
+                dirty: false,
+                modTime: st?.modTime,
+            }
             openFiles.value.push(f)
         }
         activeKey.value = key
@@ -1071,9 +1082,24 @@ async function saveActive(): Promise<boolean> {
     const content = ed.getContent()
     saving.value = true
     try {
+        // 保存前检测远程文件是否已被其它程序/会话修改，冲突时让用户确认覆盖
+        if (f.modTime && props.backend.stat) {
+            const cur = await props.backend.stat(f.path).catch(() => null)
+            if (cur && cur.modTime && cur.modTime !== f.modTime) {
+                const ok = await showConfirmDialog(
+                    '文件已被修改',
+                    `「${f.name}」在你编辑期间已被其它程序或会话修改，继续保存会覆盖对方的改动。确定覆盖？`,
+                    true,
+                    '覆盖保存',
+                )
+                if (!ok) return false
+            }
+        }
         await props.backend.writeFile(f.path, content)
         f.original = content
         f.dirty = false
+        const after = await props.backend.stat?.(f.path).catch(() => null)
+        if (after?.modTime) f.modTime = after.modTime
         ElMessage.success('已保存')
         return true
     } catch (e: any) {

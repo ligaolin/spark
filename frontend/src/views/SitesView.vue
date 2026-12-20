@@ -198,10 +198,10 @@
                             <div class="browser-frames">
                                 <div v-for="tab in browserTabs" :key="tab.key" v-show="tab.key === activeTabKey"
                                     class="frame-wrap">
-                                    <!-- 直接加载目标 URL：证书错误由 WebView2 原生忽略
-                                         （main.go 的 --ignore-certificate-errors），不走代理。
-                                         带 X-Frame-Options 反嵌入头的站点打不开，请用「窗口打开」 -->
-                                    <iframe :src="tab.url" :key="frameKey(tab)" class="browser-frame" />
+                                    <!-- 通过本地代理加载（/spark-proxy/...）：代理忽略证书校验、
+                                         改写 HTML/CSS 资源地址并支持 WebSocket 升级，
+                                         因此自签证书 / 反 iframe 头站点在内嵌页也能用 -->
+                                    <iframe :src="tab.url" :key="frameKey(tab)" :data-tab-key="tab.key" class="browser-frame" />
                                 </div>
                             </div>
                         </div>
@@ -301,7 +301,12 @@ interface SiteTreeNode {
 interface BrowserTab {
     key: string
     title: string
+    // 实际加载的代理地址（SiteService.ProxyUrl 生成，重载时同步为当前页）
     url: string
+    // 原始目标地址：用于去重与刷新
+    rawUrl: string
+    // 最近一次实际停留的页面地址（由代理注入的导航桥接脚本上报）
+    lastUrl?: string
 }
 
 const folders = ref<SiteFolder[]>([])
@@ -319,10 +324,13 @@ const browserFullscreen = ref(false)
 let tabSeq = 0
 // 每个标签的 iframe 刷新序号：刷新时 +1，通过 iframe :key 变化重新挂载实现刷新
 const iframeSeq = reactive<Record<string, number>>({})
+// 记住每个原始链接最近停留的页面：关闭标签后重新打开或全屏重挂载时
+// 直接回到该页面，避免重新加载最初入口地址（如已登录的登录页）导致白屏
+const lastVisitedByRaw = new Map<string, string>()
 
-// 内嵌浏览器：直接加载目标 URL。证书错误由 WebView2 原生忽略
-// （main.go 的 --ignore-certificate-errors），不走代理。带 X-Frame-Options
-// 反嵌入头的站点在 iframe 里打不开，这类站点请用链接卡片上的「窗口打开」。
+// 内嵌浏览器：统一通过本地代理打开（SiteService.ProxyUrl）。代理在服务端
+// 忽略证书校验、改写资源地址并支持 WebSocket；不再依赖 WebView 的全局
+// 证书忽略开关，也不会被 X-Frame-Options 拦（代理不转发它）。
 
 const showPass = reactive<Record<number, boolean>>({})
 
@@ -437,6 +445,33 @@ function onEsc(e: KeyboardEvent) {
 
 onMounted(() => window.addEventListener('keydown', onEsc))
 onBeforeUnmount(() => window.removeEventListener('keydown', onEsc))
+
+// 接收代理页内导航桥接脚本上报的当前页面地址（含 SPA 路由切换）
+function isProxyUrlString(raw: string): boolean {
+    try {
+        return new URL(raw).pathname.startsWith('/spark-proxy/')
+    } catch {
+        return false
+    }
+}
+
+function onProxyNavMessage(e: MessageEvent) {
+    const data = e.data as { __sparkProxyNav?: number; href?: string } | null
+    if (!data || data.__sparkProxyNav !== 1 || typeof data.href !== 'string' || !isProxyUrlString(data.href)) {
+        return
+    }
+    const frames = Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe.browser-frame'))
+    const frame = frames.find((el) => el.contentWindow === e.source)
+    if (!frame) return
+    const tab = browserTabs.value.find((t) => t.key === frame.dataset.tabKey)
+    if (!tab) return
+    // 只更新记录，不直接改 tab.url（绑在 iframe src 上会触发二次加载）
+    tab.lastUrl = data.href
+    lastVisitedByRaw.set(tab.rawUrl, data.href)
+}
+
+onMounted(() => window.addEventListener('message', onProxyNavMessage))
+onBeforeUnmount(() => window.removeEventListener('message', onProxyNavMessage))
 
 // ---------- 树交互 ----------
 
@@ -780,8 +815,8 @@ function openLinkInBrowser(link: SiteLink) {
     void openInSystemBrowser(link.url)
 }
 
-// 在独立应用窗口（顶层 WebView）打开：不受 iframe 反嵌入头限制，
-// 证书由全局 --ignore-certificate-errors 忽略，POST / WebSocket 均正常。
+// 在独立应用窗口（顶层 WebView）打开：不受 iframe 反嵌入头限制；
+// 地址经本地代理访问（证书校验由代理跳过），POST / WebSocket 均正常。
 async function openLinkInApp(link: SiteLink) {
     try {
         await SiteService.OpenInApp(normalizeUrl(link.url), link.name)
@@ -823,16 +858,20 @@ async function openViaSsh(rawUrl: string, mode: 'tab' | 'window', title = '') {
     const connectionId = await pickSshConnection(rawUrl)
     if (!connectionId) return
     try {
-        const t = await SiteService.OpenTunnel(connectionId, rawUrl)
+        const targetUrl = normalizeUrl(rawUrl)
+        const t = await SiteService.OpenTunnel(connectionId, targetUrl)
         // 窗口标题用站点名，多个 SSH 窗口才分得清；同一隧道复用同一本地地址，
         // 所以 OpenInApp 的按名去重能命中，重复点击是聚焦而不是再开一个窗口
         const winTitle = title || t.connectionName || 'SSH 隧道'
+        // 通过本地代理打开「原始站点 URL」而不是 127.0.0.1 隧道地址：
+        // 代理会自动识别活动隧道的 host:port 并改走隧道拨号，同时保留原始
+        // Host / SNI / Referer，避免宝塔面板的域名绑定与 Host 校验失败。
         if (mode === 'window') {
-            await SiteService.OpenInApp(t.localUrl, winTitle)
+            await SiteService.OpenInApp(targetUrl, winTitle)
             ElMessage.success('已建立 SSH 隧道，并在独立窗口打开')
         } else {
-            ElMessage.success(`隧道已建立：${t.localUrl}`)
-            openTab(`SSH · ${title || rawUrl}`, t.localUrl)
+            ElMessage.success(`隧道已建立：${t.sourceUrl || t.localUrl}`)
+            openTab(`SSH · ${title || rawUrl}`, targetUrl)
         }
         tunnels.value = (await SiteService.ListTunnels()) ?? []
     } catch (e: any) {
@@ -858,7 +897,7 @@ async function openTunnelManager() {
 }
 
 function openTunnelTab(t: TunnelInfo) {
-    openTab(`SSH · ${t.connectionName}`, t.localUrl)
+    openTab(`SSH · ${t.connectionName}`, t.sourceUrl || t.localUrl)
 }
 
 async function closeTunnel(id: string) {
@@ -910,20 +949,46 @@ async function confirmOpenUrl() {
     }
 }
 
-function openTab(title: string, url: string) {
-    const existing = browserTabs.value.find((t) => t.url === url)
+async function openTab(title: string, url: string) {
+    const existing = browserTabs.value.find((t) => t.rawUrl === url)
     if (existing) {
         activeTabKey.value = existing.key
         return
     }
+    // 打开前先确定恢复页面：优先用本页内嵌标签记录的实际地址，
+    // 其次用后端记录的该站点最近访问页面（例如刚在独立窗口里登录过）
+    let target = lastVisitedByRaw.get(url) || url
+    if (!lastVisitedByRaw.has(url)) {
+        try {
+            const last = await SiteService.LastVisitedTarget(url)
+            if (last) target = last
+        } catch {
+            /* 查询失败则使用原始入口地址 */
+        }
+    }
+    // 走本地代理：跳过证书校验、改写页面内资源地址、支持 WebSocket 升级
+    let loadUrl = url
+    try {
+        loadUrl = (await SiteService.ProxyUrl(target)) || url
+    } catch {
+        /* 代理不可用时退回直连 */
+    }
+    // 等待代理地址期间可能已有同名标签打开
+    const dup = browserTabs.value.find((t) => t.rawUrl === url)
+    if (dup) {
+        activeTabKey.value = dup.key
+        return
+    }
     const key = 'tab-' + ++tabSeq
-    browserTabs.value.push({ key, title, url })
+    browserTabs.value.push({ key, title, url: loadUrl, rawUrl: url, lastUrl: loadUrl })
     activeTabKey.value = key
 }
 
 function closeTab(key: string) {
     const idx = browserTabs.value.findIndex((t) => t.key === key)
     if (idx < 0) return
+    const closing = browserTabs.value[idx]
+    if (closing.lastUrl) lastVisitedByRaw.set(closing.rawUrl, closing.lastUrl)
     browserTabs.value.splice(idx, 1)
     if (activeTabKey.value === key) {
         activeTabKey.value =
@@ -983,6 +1048,9 @@ function onTabCtxPick(item: CtxItem) {
 
 function closeBrowserTabs(list: BrowserTab[], activateKey?: string) {
     if (!list.length) return
+    for (const t of list) {
+        if (t.lastUrl) lastVisitedByRaw.set(t.rawUrl, t.lastUrl)
+    }
     const keys = new Set(list.map((t) => t.key))
     browserTabs.value = browserTabs.value.filter((t) => !keys.has(t.key))
     if (keys.has(activeTabKey.value ?? '')) {
@@ -997,6 +1065,11 @@ function closeBrowserTabs(list: BrowserTab[], activateKey?: string) {
 }
 
 function toggleFullscreen() {
+    // 全屏切换会显隐左侧面板，ElementPlus Splitter 重排 DOM 时可能使 iframe
+    // 重新挂载加载；先把地址同步为当前实际页面，避免回到最初入口（如登录页）
+    for (const tab of browserTabs.value) {
+        if (tab.lastUrl) tab.url = tab.lastUrl
+    }
     browserFullscreen.value = !browserFullscreen.value
 }
 
@@ -1006,6 +1079,8 @@ function frameKey(tab: BrowserTab): string {
 }
 
 function refreshTab(key: string) {
+    const tab = browserTabs.value.find((t) => t.key === key)
+    if (tab?.lastUrl) tab.url = tab.lastUrl
     iframeSeq[key] = (iframeSeq[key] || 0) + 1
 }
 

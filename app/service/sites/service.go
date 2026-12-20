@@ -410,9 +410,9 @@ func (s *SiteService) OpenInBrowser(url string) error {
 }
 
 // OpenInApp opens a URL in a new in-app window (its own top-level WebView).
-// 顶层导航不受 iframe 反嵌入头（X-Frame-Options / CSP frame-ancestors）限制，
-// 证书错误由全局 --ignore-certificate-errors 忽略，POST / WebSocket 等交互也都正常，
-// 是打开宝塔面板等管理后台最可靠的方式。
+// 顶层导航不受 iframe 反嵌入头（X-Frame-Options / CSP frame-ancestors）限制；
+// 地址走本地代理（跳过证书校验并支持 WebSocket），使自签站点、宝塔面板等
+// 管理后台在没有全局 --ignore-certificate-errors 的情况下也能正常打开。
 // 同一链接只保留一个窗口：已存在时更新标题/地址并聚焦，避免重复开窗
 // （Wails「Multiple Windows」文档的最佳实践：给窗口命名 + GetByName 去重）。
 func (s *SiteService) OpenInApp(url, title string) error {
@@ -423,10 +423,21 @@ func (s *SiteService) OpenInApp(url, title string) error {
 	if strings.TrimSpace(title) == "" {
 		title = "站点"
 	}
+	// 能走代理就走代理：代理处理证书校验、响应改写与 WebSocket 升级。
+	// 若该站点已有上次访问页面（例如已登录并跳到面板首页），新窗口直接
+	// 恢复到该页面，避免重新打开登录入口后在 SPA 中白屏。
+	target := url
+	if last := lastTargetForOrigin(url); last != "" {
+		target = last
+	}
+	openURL := url
+	if p, err := s.ProxyUrl(target); err == nil && p != "" {
+		openURL = p
+	}
 	name := "site:" + url
 	if w, ok := application.Get().Window.GetByName(name); ok {
 		w.SetTitle(title)
-		w.SetURL(url)
+		// 已存在的窗口保持当前页面，仅聚焦，不重置到入口地址
 		w.Show()
 		w.Focus()
 		return nil
@@ -434,7 +445,7 @@ func (s *SiteService) OpenInApp(url, title string) error {
 	application.Get().Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:      name,
 		Title:     title,
-		URL:       url,
+		URL:       openURL,
 		Width:     1280,
 		Height:    820,
 		MinWidth:  480,

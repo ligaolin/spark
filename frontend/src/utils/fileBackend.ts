@@ -19,6 +19,8 @@ export interface FileBackend {
   copy?(srcPath: string, dstPath: string, isDir?: boolean): Promise<void>
   // 服务器端压缩 / 解压（SFTP 专有：借助服务器 tar / unzip 命令）
   archive?(srcPath: string, dstPath: string): Promise<void>
+  // 批量压缩：把同一目录下的多个条目打进同一个归档
+  archiveMany?(srcPaths: string[], dstPath: string): Promise<void>
   extract?(archivePath: string, dstDir: string): Promise<void>
   remove(path: string, isDir: boolean): Promise<void>
   chmod?(path: string, mode: number): Promise<void>
@@ -27,8 +29,8 @@ export interface FileBackend {
   owner?(path: string): Promise<FileOwner | null>
   listUsers?(): Promise<OSUser[]>
   chown?(path: string, uid: number, gid: number, recursive: boolean): Promise<void>
-  upload(localPath: string, remotePath: string): Promise<void>
-  download(remotePath: string, localPath: string, isDir?: boolean): Promise<void>
+  upload(localPath: string, remotePath: string, taskId?: string): Promise<void>
+  download(remotePath: string, localPath: string, isDir?: boolean, taskId?: string): Promise<void>
   // 编辑器：读取 / 保存文本文件
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
@@ -78,6 +80,9 @@ export function makeLocalBackend(): FileBackend {
     writeFile: (p, c) => LocalService.WriteFile(p, c),
     readBinary: (p) => LocalService.ReadBinary(p),
     search: async (d, p, m, opts) => (await LocalService.Search(d, p, m, opts)) ?? [],
+    searchStream: async (d, p, m, opts, sid) =>
+      (await LocalService.SearchStream(d, p, m, sid, opts)) ?? [],
+    cancelSearch: (sid) => LocalService.CancelSearch(sid),
     dirSize: (p) => LocalService.DirSize(p),
     replace: (d, p, r, m, opts) => LocalService.Replace(d, p, r, m, opts),
   }
@@ -99,6 +104,7 @@ export function makeSftpBackend(getSessionId: () => string, scope?: string): Fil
     rename: (a, b) => SFTPFileService.Rename(getSessionId(), a, b),
     copy: (a, b) => SFTPFileService.Copy(getSessionId(), a, b),
     archive: (src, dst) => SFTPFileService.Archive(getSessionId(), src, dst),
+    archiveMany: (srcs, dst) => SFTPFileService.ArchiveMany(getSessionId(), srcs, dst),
     extract: (p, dir) => SFTPFileService.Extract(getSessionId(), p, dir),
     remove: (p) => SFTPFileService.Remove(getSessionId(), p),
     chmod: (p, m) => SFTPFileService.Chmod(getSessionId(), p, m),
@@ -106,8 +112,8 @@ export function makeSftpBackend(getSessionId: () => string, scope?: string): Fil
     owner: (p) => SFTPFileService.Owner(getSessionId(), p),
     listUsers: async () => (await SFTPFileService.ListUsers(getSessionId())) ?? [],
     chown: (p, uid, gid, recursive) => SFTPFileService.Chown(getSessionId(), p, uid, gid, recursive),
-    upload: (l, r) => SFTPFileService.Upload(getSessionId(), l, r),
-    download: (r, l) => SFTPFileService.Download(getSessionId(), r, l),
+    upload: (l, r, tid) => SFTPFileService.Upload(getSessionId(), l, r, tid ?? ''),
+    download: (r, l, _isDir, tid) => SFTPFileService.Download(getSessionId(), r, l, tid ?? ''),
     readFile: (p) => SFTPFileService.ReadFile(getSessionId(), p),
     writeFile: (p, c) => SFTPFileService.WriteFile(getSessionId(), p, c),
     readBinary: (p) => SFTPFileService.ReadBinary(getSessionId(), p),
@@ -134,12 +140,15 @@ export function makeFtpBackend(getSessionId: () => string, scope?: string): File
     rename: (a, b) => FTPFileService.Rename(getSessionId(), a, b),
     copy: (a, b, isDir) => FTPFileService.Copy(getSessionId(), a, b, !!isDir),
     remove: (p, isDir) => FTPFileService.Remove(getSessionId(), p, isDir),
-    upload: (l, r) => FTPFileService.Upload(getSessionId(), l, r),
-    download: (r, l, isDir) => FTPFileService.Download(getSessionId(), r, l, !!isDir),
+    upload: (l, r, tid) => FTPFileService.Upload(getSessionId(), l, r, tid ?? ''),
+    download: (r, l, isDir, tid) => FTPFileService.Download(getSessionId(), r, l, !!isDir, tid ?? ''),
     readFile: (p) => FTPFileService.ReadFile(getSessionId(), p),
     writeFile: (p, c) => FTPFileService.WriteFile(getSessionId(), p, c),
     readBinary: (p) => FTPFileService.ReadBinary(getSessionId(), p),
     search: async (d, p, m, opts) => (await FTPFileService.Search(getSessionId(), d, p, m, opts)) ?? [],
+    searchStream: async (d, p, m, opts, sid) =>
+      (await FTPFileService.SearchStream(getSessionId(), d, p, m, sid, opts)) ?? [],
+    cancelSearch: (sid) => FTPFileService.CancelSearch(sid),
     dirSize: (p) => FTPFileService.DirSize(getSessionId(), p),
     replace: (d, p, r, m, opts) => FTPFileService.Replace(getSessionId(), d, p, r, m, opts),
   }

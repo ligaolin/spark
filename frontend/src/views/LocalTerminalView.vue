@@ -16,9 +16,8 @@
         </el-icon>
         <p>还没有本地终端</p>
         <div class="empty-actions">
-          <el-select v-model="shellChoice" size="default" style="width: 180px">
-            <el-option label="PowerShell（默认）" value="" />
-            <el-option label="cmd.exe" value="cmd" />
+          <el-select v-model="shellChoice" size="default" style="width: 220px">
+            <el-option v-for="opt in shellChoices" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
           <el-button type="primary" @click="newTerminal">新建本地终端</el-button>
         </div>
@@ -38,8 +37,7 @@
           </div>
           <el-select v-model="shellChoice" size="small" class="tab-shell-select"
             title="新终端的 shell">
-            <el-option label="PowerShell（默认）" value="" />
-            <el-option label="cmd.exe" value="cmd" />
+            <el-option v-for="opt in shellChoices" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
           <div class="tab-add" title="新建本地终端" @click="newTerminal">
             <el-icon>
@@ -48,9 +46,8 @@
           </div>
         </div>
         <div class="term-area">
-          <KeepAlive>
-            <LocalTerminalPane v-if="store.activeTab" :key="store.activeKey" :tab="store.activeTab!" />
-          </KeepAlive>
+          <LocalTerminalPane v-for="tab in store.tabs" v-show="tab.key === store.activeKey" :key="tab.key"
+            :tab="tab" />
         </div>
       </template>
     </template>
@@ -60,13 +57,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Platform, Close, Plus, CloseBold, DArrowRight, CircleClose } from '@element-plus/icons-vue'
 import LocalTerminalPane from '../components/LocalTerminalPane.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import type { CtxItem } from '../components/ContextMenu.vue'
 import { useLocalTerminalStore, type LocalTerminalTab } from '../stores/localTerminal'
 import { isAndroidApp } from '../utils/platform'
+import { LocalTerminalService, type ShellOption } from '../utils/wails'
 
 const store = useLocalTerminalStore()
 const android = isAndroidApp()
@@ -79,13 +77,34 @@ const tabCtxItems = ref<(CtxItem | 'divider')[]>([])
 const tabCtxTab = ref<LocalTerminalTab | null>(null)
 const tabCtxIndex = ref(-1)
 
-// 新建终端使用的 shell（'' = 平台默认，Windows 为 PowerShell）
+// 新建终端使用的 shell（'' = 平台默认）
 const shellChoice = ref('')
+const availableShells = ref<ShellOption[]>([])
+const shellChoices = computed(() => [
+  {
+    value: '',
+    label: availableShells.value.length ? `默认（${availableShells.value[0].label}）` : '默认 shell',
+  },
+  ...availableShells.value.map((s) => ({ value: s.path, label: s.label })),
+])
+
+onMounted(async () => {
+  try {
+    availableShells.value = (await LocalTerminalService.AvailableShells()) ?? []
+  } catch {
+    availableShells.value = []
+  }
+})
 
 function shellLabel(shell: string): string {
-  if (shell === 'powershell') return 'PowerShell'
-  if (shell === 'cmd') return 'cmd.exe'
-  return shell || 'PowerShell'
+  if (!shell) return availableShells.value[0]?.label || '默认'
+  const lower = shell.toLowerCase()
+  if (lower.includes('pwsh')) return 'PowerShell 7+'
+  if (lower.includes('powershell')) return 'Windows PowerShell'
+  if (lower.includes('cmd')) return 'cmd.exe'
+  if (lower.includes('bash')) return 'Git Bash'
+  const found = availableShells.value.find((s) => s.path === shell)
+  return found ? found.label : shell
 }
 
 function newTerminal() {
@@ -177,7 +196,7 @@ function closeTabs(list: LocalTerminalTab[]) {
 }
 
 .tab-shell-select {
-  width: 110px;
+  width: 170px;
   margin-left: auto;
   flex-shrink: 0;
   align-self: center;

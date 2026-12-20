@@ -82,7 +82,10 @@
         :step="256"
         style="width: 160px"
       />
-      <div class="ai-note-inline">单次回复的最大 token 数，0 表示不限制（交给服务商默认值）</div>
+      <div class="ai-note-inline">
+        单次回复的最大 token 数，0 表示不限制（交给服务商默认值）。
+        推理模型（如 deepseek-reasoner、qwen3、o1/o3 等）的思考过程也占用这个额度，建议设为 8192 以上，否则可能出现"没有返回内容"
+      </div>
     </el-form-item>
 
     <el-form-item label="系统提示词">

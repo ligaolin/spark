@@ -164,6 +164,13 @@ export function SetRequestBaseURL(id: number, baseURL: string): $CancellableProm
 }
 
 /**
+ * StopStress 取消当前正在进行的压测（worker 检查到取消后尽快退出）。
+ */
+export function StopStress(): $CancellablePromise<void> {
+    return $Call.ByID(4030384992);
+}
+
+/**
  * StressTest runs a concurrent stress test with the given request.
  */
 export function StressTest(req: types$0.StressTestRequest): $CancellablePromise<types$0.StressTestResult> {

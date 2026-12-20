@@ -50,14 +50,16 @@
         <UpdateDialog />
         <!-- AI 结果弹窗（终端助手 / 编辑器 / 文档助手共用） -->
         <AiResultDialog />
+        <!-- 命令面板（Ctrl+Shift+P） -->
+        <CommandPalette v-model="paletteVisible" />
     </el-config-provider>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElNotification } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { useRoute, useRouter } from 'vue-router'
-import appRouter, { toggleableRoutes } from './utils/router'
 import { Window, Events } from '@wailsio/runtime'
 import {
     Monitor,
@@ -75,6 +77,7 @@ import {
 import DialogHost from './components/DialogHost.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
 import AiResultDialog from './components/AiResultDialog.vue'
+import CommandPalette from './components/CommandPalette.vue'
 import { useShortcutsStore, eventToCombo } from './stores/shortcuts'
 import { useSettingsStore } from './stores/settings'
 import { useLocalTerminalStore } from './stores/localTerminal'
@@ -94,6 +97,7 @@ const shortcuts = useShortcutsStore()
 const settings = useSettingsStore()
 
 const isDark = computed(() => settings.theme === 'dark')
+const paletteVisible = ref(false)
 
 async function toggleTheme() {
     try {
@@ -149,57 +153,48 @@ const menu = computed(() => {
         )
 })
 
-// 路由路径 → 组件名映射（用于 keep-alive include 过滤）
-const pathToCompName: Record<string, string> = {
-    '/connections': 'ConnectionsView',
-    '/terminal': 'TerminalView',
-    '/sftp': 'SftpView',
-    '/ftp': 'FtpView',
-    '/documents': 'DocumentsView',
-    '/sites': 'SitesView',
-    '/remote-editor': 'RemoteEditorView',
-    '/local-terminal': 'LocalTerminalView',
-    '/rest': 'RestView',
-}
-
-const visibleCompNames = computed(() =>
-    toggleableRoutes
-        .filter((r) => r.path && !settings.hiddenMenuPaths.has(r.path))
-        .map((r) => pathToCompName[r.path])
-        .concat('SettingsView')
-)
-
-function syncHiddenRoutes(hidden: Set<string>) {
-    for (const r of toggleableRoutes) {
-        const name = r.path
-        if (hidden.has(name)) {
-            appRouter.removeRoute(name)
-            // 如果当前正在隐藏的路由上，重定向到第一个可见路由
-            if (route.path === name) {
-                const first = menu.value[0]
-                router.push(first ? first.path : '/terminal')
-            }
-        } else {
-            if (!appRouter.hasRoute(name)) {
-                appRouter.addRoute(r)
-            }
-        }
-    }
-}
+// 全部路由始终注册：隐藏菜单只影响侧边栏显示，不影响功能可用性（快捷键、SFTP 跳转等仍可使用）。
+// keep-alive 固定缓存全部视图，避免切换隐藏状态时卸载正在使用的会话（终端/SFTP 连接等）。
+const visibleCompNames = [
+    'ConnectionsView',
+    'TerminalView',
+    'SftpView',
+    'FtpView',
+    'DocumentsView',
+    'SitesView',
+    'RemoteEditorView',
+    'LocalTerminalView',
+    'RestView',
+    'SettingsView',
+]
 
 // 全局快捷键分发（输入框/终端等可输入区域不拦截；纯功能键 F1~F12 除外）
 function onKeyDown(e: KeyboardEvent) {
     const t = e.target as HTMLElement | null
     const combo = eventToCombo(e)
     const isPureFunctionKey = !!combo && /^f(\d{1,2})$/.test(combo)
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) && !isPureFunctionKey) {
+    // 命令面板快捷键在输入框 / 终端聚焦时也应可用
+    const paletteKey = shortcuts.items.find((a) => a.id === 'ui.command-palette')?.key.toLowerCase() ?? ''
+    const isPaletteKey = !!combo && combo === paletteKey
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) && !isPureFunctionKey && !isPaletteKey) {
         return
     }
     if (!combo) return
     const action = shortcuts.items.find((a) => a.key.toLowerCase() === combo)
     if (!action) return
+    // 终端内快捷键由 TerminalPane 自己处理，这里只分发全局动作，
+    // 避免在文件面板等非输入区域误拦截 Ctrl+C / Ctrl+V 等终端组合键
+    const globalActions = new Set([
+        'nav.local-terminal', 'nav.connections', 'nav.terminal', 'nav.ftp', 'nav.documents',
+        'nav.sites', 'nav.editor', 'nav.rest', 'terminal.new', 'terminal.close',
+        'panel.toggle', 'devtools.toggle', 'ui.command-palette',
+    ])
+    if (!globalActions.has(action.id)) return
     e.preventDefault()
     switch (action.id) {
+        case 'ui.command-palette':
+            paletteVisible.value = !paletteVisible.value
+            break
         case 'nav.connections':
             router.push('/connections')
             break
@@ -243,11 +238,21 @@ function onKeyDown(e: KeyboardEvent) {
 onMounted(() => {
     shortcuts.load()
     settings.load().then(() => {
+        // 远程数据库连不上时后端回退到本地库，这里显式告知，避免用户以为配置全丢了
+        const dbWarn = settings.values['db.fallbackWarning']
+        if (dbWarn) {
+            void settings.set('db.fallbackWarning', '')
+            ElNotification({
+                title: '数据库回退提示',
+                message: `本次已临时回退到本地数据库（配置/连接可能与预期不一致）：${dbWarn}`,
+                type: 'warning',
+                duration: 12000,
+                showClose: true,
+            })
+        }
         // 数据库设置为准，覆盖启动时的本地缓存
         applyTheme(settings.theme)
         cacheTheme(settings.theme)
-        // 根据配置隐藏/显示路由
-        syncHiddenRoutes(settings.hiddenMenuPaths)
     })
     // Markdown 预览 / AI 回复里的 <a> 链接：拦下 WebView 内的默认导航，
     // 改按「编辑器链接打开方式」打开（否则会把整个应用页面顶掉）
@@ -270,11 +275,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
     window.removeEventListener('keydown', onKeyDown)
 })
-
-watch(
-    () => settings.hiddenMenuPaths,
-    (hidden) => syncHiddenRoutes(hidden),
-)
 </script>
 
 <style scoped>

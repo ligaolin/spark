@@ -4,10 +4,15 @@ package terminal
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -15,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"spark/app/service/logx"
 	"spark/app/service/settings"
 	"spark/app/service/sshconn"
 	"spark/app/service/sshlib"
@@ -31,6 +37,11 @@ type TerminalService struct {
 	mu       sync.RWMutex
 	sessions map[string]*sshSession
 
+	// lastCwd 按 serverKey 记住上次工作目录（来自 OSC 7 或初始目录），
+	// 断线重连时把新会话 cd 回该目录。
+	cwdMu   sync.Mutex
+	lastCwd map[string]string
+
 	tunnelMu  sync.Mutex
 	tunnels   map[string]*sshTunnel
 	tunnelSeq uint64 // 隧道创建序号（列表排序用）
@@ -41,7 +52,7 @@ type sshSession struct {
 	// serverKey 是 user@host:port，用于把 AI 对话历史按服务器归类，
 	// 重连后（session id 变化）仍能找回同一台服务器的记录。
 	serverKey string
-	client    *xssh.Client
+	client    *sshlib.Client
 	sess      *xssh.Session
 	stdin     io.WriteCloser
 
@@ -51,6 +62,9 @@ type sshSession struct {
 
 	mu     sync.Mutex
 	closed bool
+	// writeMu 仅串行化 stdin 写入，独立于 mu：阻塞的网络写不应拖住输出读取
+	// （appendTail）和 IsConnected 等状态查询。
+	writeMu sync.Mutex
 	// tail 是最近一段 PTY 原始输出（含 ANSI 控制序列），供 AI 助手读取
 	// "终端刚才发生了什么"（见 RecentOutput），避免它对着报错一问三不知。
 	// 用定长环形缓冲，避免每来一块输出就整体搬移一次（旧实现是 O(n²)）。
@@ -60,10 +74,19 @@ type sshSession struct {
 
 	// 输出合批：把细碎的 PTY 数据块按 ~16ms 窗口合并成一次事件发给前端，
 	// 大幅降低跨进程事件与 xterm 写入次数（大文件 cat / 日志刷屏时尤其明显）。
+	// logW 与 flushOutputLocked 都受 outMu 保护。
 	outMu     sync.Mutex
 	outBuf    []byte
 	outTimer  *time.Timer
 	outClosed bool
+	logW      *asyncLogWriter
+
+	// manual 表示用户主动断开（标签关闭 / 点断开），watch 据此不把退出判为异常。
+	manual bool
+	// lastCwd 最近一次从 OSC 7 或初始目录得到的工作目录；cwdBuf 是跨数据块
+	// 拼接 OSC 序列的滚动缓冲（均受 mu 保护）。
+	lastCwd string
+	cwdBuf  []byte
 }
 
 // ServiceName implements application.ServiceName.
@@ -72,6 +95,13 @@ func (t *TerminalService) ServiceName() string { return "TerminalService" }
 // Shared instance so the terminal AI agent can run commands on existing
 // sessions without a frontend round-trip.
 var global *TerminalService
+
+// sessionClosedHook 在会话彻底关闭后回调（供上层释放按 sessionId 缓存的资源，
+// 如 AI 对话内存缓存），由 main 装配，避免 terminal ↔ agent 循环依赖。
+var sessionClosedHook func(sessionID string)
+
+// SetSessionClosedHook registers a callback invoked when a terminal session closes.
+func SetSessionClosedHook(fn func(sessionID string)) { sessionClosedHook = fn }
 
 // SetGlobal registers the shared TerminalService instance (called from main).
 func SetGlobal(t *TerminalService) { global = t }
@@ -119,10 +149,16 @@ func (t *TerminalService) ServerKey(id string) string {
 // ExecCommand runs a command on an existing session through a fresh SSH exec
 // channel, returning combined output and exit code.
 func ExecCommand(id, command string) (string, int, error) {
+	return ExecCommandContext(context.Background(), id, command)
+}
+
+// ExecCommandContext 与 ExecCommand 相同，但 ctx 被取消时立即向远端命令发送
+// SIGKILL 并关闭 exec 通道（供可取消的 AI 助手命令执行使用）。
+func ExecCommandContext(ctx context.Context, id, command string) (string, int, error) {
 	if global == nil {
 		return "", -1, errors.New("终端服务未初始化")
 	}
-	return global.runCommandWithTimeout(id, command, 180*time.Second)
+	return global.runCommandWithContext(ctx, id, command, 180*time.Second)
 }
 
 // Connect establishes an SSH connection and starts an interactive shell.
@@ -135,6 +171,13 @@ func (t *TerminalService) Connect(opts types.ConnectOptions) (string, error) {
 		opts.Port = 22
 	}
 	opts = sshconn.Resolve(opts)
+	serverKey := serverKeyFor(opts)
+	// 断线重连：恢复该服务器上次的工作目录（OSC 7 上报或上次初始目录）
+	if opts.RestoreCwd && strings.TrimSpace(opts.DefaultDir) == "" {
+		if cwd := t.lastCwdFor(serverKey); cwd != "" {
+			opts.DefaultDir = cwd
+		}
+	}
 
 	client, err := sshlib.Dial(opts)
 	if err != nil {
@@ -158,7 +201,7 @@ func (t *TerminalService) Connect(opts types.ConnectOptions) (string, error) {
 	// SSH Agent 转发：转发失败（本地 agent 不可用 / 注册处理器失败）时快速失败，
 	// 避免用户以为已开启转发但实际没生效。
 	if opts.ForwardAgent {
-		if err := setupAgentForwarding(client, sess); err != nil {
+		if err := setupAgentForwarding(client.Client, sess); err != nil {
 			sess.Close()
 			client.Close()
 			return "", err
@@ -174,11 +217,18 @@ func (t *TerminalService) Connect(opts types.ConnectOptions) (string, error) {
 
 	s := &sshSession{
 		id:        id,
-		serverKey: serverKeyFor(opts),
+		serverKey: serverKey,
 		client:    client,
 		sess:      sess,
 		stdin:     stdin,
 		stopKA:    make(chan struct{}),
+		lastCwd:   strings.TrimSpace(opts.DefaultDir),
+	}
+	if s.lastCwd != "" {
+		t.rememberCwd(serverKey, s.lastCwd)
+	}
+	if lw := openTerminalLog(opts, id); lw != nil {
+		s.logW = newAsyncLogWriter(lw)
 	}
 
 	// 保活：定期发送 SSH keepalive，连接死亡（网络中断/空闲超时被断开）时
@@ -190,7 +240,11 @@ func (t *TerminalService) Connect(opts types.ConnectOptions) (string, error) {
 			sshlib.KeepAliveLoop(s.stopKA, func() error {
 				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
 				return err
-			}, time.Duration(ka)*time.Second, 10*time.Second, 3, func() { s.close() })
+			}, time.Duration(ka)*time.Second, 10*time.Second, 3, func() {
+				// close() 会等待 kaWg（含当前保活协程）退出，这里必须异步调用，
+				// 否则保活协程等待自己退出，永久死锁（表现为标签显示已连接但输入全被拒）。
+				go s.close()
+			})
 		}()
 	}
 
@@ -225,6 +279,27 @@ func (t *TerminalService) Connect(opts types.ConnectOptions) (string, error) {
 		s.close()
 		return "", fmt.Errorf("启动远程 shell 失败: %w", err)
 	}
+	// 初始目录：启动 shell 后立即 cd 过去（兼容 bash/zsh/fish/sh 与
+	// Windows OpenSSH 的 PowerShell；比包装 exec 命令更稳妥）
+	if dir := strings.TrimSpace(opts.DefaultDir); dir != "" {
+		s.writeMu.Lock()
+		_, werr := stdin.Write([]byte("cd " + shQuote(dir) + "\r"))
+		s.writeMu.Unlock()
+		if werr != nil {
+			s.close()
+			return "", fmt.Errorf("设置初始目录失败: %w", werr)
+		}
+	}
+	// 启动后自动执行的命令（例如 docker exec 进入容器）；只取单行，避免注入多余控制字符
+	if initCmd := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(opts.InitCommand)); initCmd != "" {
+		s.writeMu.Lock()
+		_, werr := stdin.Write([]byte(initCmd + "\r"))
+		s.writeMu.Unlock()
+		if werr != nil {
+			s.close()
+			return "", fmt.Errorf("执行初始命令失败: %w", werr)
+		}
+	}
 
 	t.ensure()
 	t.mu.Lock()
@@ -242,11 +317,17 @@ func (t *TerminalService) Write(id, data string) error {
 		return fmt.Errorf("会话 %q 不存在", id)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return errors.New("会话已关闭")
 	}
-	_, err := s.stdin.Write([]byte(data))
+	stdin := s.stdin
+	s.mu.Unlock()
+
+	// 持 writeMu 而不是 mu：保证按键顺序的同时，慢速网络写不会阻塞输出线程。
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := stdin.Write([]byte(data))
 	return err
 }
 
@@ -264,6 +345,11 @@ func (t *TerminalService) Resize(id string, rows, cols int) error {
 
 // Disconnect closes the session and its underlying SSH connection.
 func (t *TerminalService) Disconnect(id string) error {
+	if s := t.get(id); s != nil {
+		s.mu.Lock()
+		s.manual = true
+		s.mu.Unlock()
+	}
 	t.removeSession(id)
 	return nil
 }
@@ -290,6 +376,31 @@ func (t *TerminalService) runCommandWithExit(id, command string) (string, int, e
 
 // runCommandWithTimeout runs a command with a custom timeout.
 func (t *TerminalService) runCommandWithTimeout(id, command string, timeout time.Duration) (string, int, error) {
+	return t.runCommandWithContext(context.Background(), id, command, timeout)
+}
+
+// killCommandSession 向远端命令发送 SIGKILL 并等待读取协程结束；远端进程若
+// 处于 D 状态 / 不响应 SIGKILL，有界等待后强制关闭通道，避免调用方永久挂起。
+func killCommandSession(sess *xssh.Session, wg *sync.WaitGroup) {
+	_ = sess.Signal(xssh.SIGKILL)
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		_ = sess.Close()
+		select {
+		case <-finished:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// runCommandWithContext runs a command with a custom timeout and cancellation.
+func (t *TerminalService) runCommandWithContext(ctx context.Context, id, command string, timeout time.Duration) (string, int, error) {
 	s := t.get(id)
 	if s == nil {
 		return "", -1, fmt.Errorf("会话 %q 不存在", id)
@@ -319,7 +430,7 @@ func (t *TerminalService) runCommandWithTimeout(id, command string, timeout time
 	// 用 StdoutPipe/StderrPipe 显式读取，并用 WaitGroup 等读取协程写完。
 	// 否则 x/crypto/ssh 的 Wait() 可能在输出协程写完前就返回，导致
 	// 命令输出为空或截断（df -h 这类短输出尤其容易踩到）。
-	var out, errBuf bytes.Buffer
+	var out, errBuf syncBuffer
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); _, _ = io.Copy(&out, stdout) }()
@@ -331,6 +442,10 @@ func (t *TerminalService) runCommandWithTimeout(id, command string, timeout time
 	done := make(chan error, 1)
 	go func() { done <- sess.Wait() }()
 
+	// 用 NewTimer + Stop：命令正常返回后不留下一个要等满超时才释放的定时器
+	// （进程列表 / IP 状态是定时轮询的，每个请求都会走这里）。
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case err := <-done:
 		wg.Wait()
@@ -342,11 +457,53 @@ func (t *TerminalService) runCommandWithTimeout(id, command string, timeout time
 			return "", -1, fmt.Errorf("执行命令失败: %w", err)
 		}
 		return out.String(), 0, nil
-	case <-time.After(timeout):
-		_ = sess.Signal(xssh.SIGKILL)
-		wg.Wait()
+	case <-ctx.Done():
+		killCommandSession(sess, &wg)
+		return out.String(), -1, fmt.Errorf("命令已取消: %w", ctx.Err())
+	case <-timer.C:
+		killCommandSession(sess, &wg)
 		return out.String(), -1, fmt.Errorf("命令执行超时（%d 秒），已终止", int(timeout.Seconds()))
 	}
+}
+
+// syncBuffer 是并发安全的限长输出缓冲：超时分支可能在读取协程尚未退出时
+// 读取已收集的输出，用锁避免数据竞争。最多保留 maxSyncBufferSize 字节，
+// 超出部分丢弃并标记截断，防止 cat 大文件等命令把应用内存撑爆。
+type syncBuffer struct {
+	mu        sync.Mutex
+	b         bytes.Buffer
+	truncated bool
+}
+
+// maxSyncBufferSize 单个命令输出保留上限（4MB）。
+const maxSyncBufferSize = 4 << 20
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// 始终返回 len(p)，让 io.Copy 继续把管道读空，避免远端命令因写阻塞而卡住。
+	remain := maxSyncBufferSize - s.b.Len()
+	if remain <= 0 {
+		s.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remain {
+		s.b.Write(p[:remain])
+		s.truncated = true
+		return len(p), nil
+	}
+	_, _ = s.b.Write(p)
+	return len(p), nil
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.b.String()
+	if s.truncated {
+		out += "\n…（输出超过 4MB，已截断）"
+	}
+	return out
 }
 
 // processListScript 列出远程进程（前 200 个，前端按 CPU 排序）
@@ -383,6 +540,36 @@ func (t *TerminalService) KillProcess(id string, pid int) error {
 		msg := strings.TrimSpace(out)
 		if msg == "" {
 			msg = fmt.Sprintf("kill 返回退出码 %d（可能权限不足）", code)
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+// processSignals 允许通过 SignalProcess 发送的信号白名单（避免任意字符串拼进命令）。
+var processSignals = map[string]bool{
+	"TERM": true, "KILL": true, "HUP": true, "INT": true, "QUIT": true,
+	"USR1": true, "USR2": true, "STOP": true, "CONT": true,
+}
+
+// SignalProcess sends a POSIX signal (TERM/KILL/HUP/INT/QUIT/USR1/USR2/STOP/CONT)
+// to a remote process by PID.
+func (t *TerminalService) SignalProcess(id string, pid int, signal string) error {
+	if pid <= 0 {
+		return errors.New("无效的进程号")
+	}
+	sig := strings.ToUpper(strings.TrimSpace(signal))
+	if !processSignals[sig] {
+		return errors.New("不支持的信号类型")
+	}
+	out, code, err := t.runCommandWithExit(id, fmt.Sprintf("kill -%s %d", sig, pid))
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = fmt.Sprintf("kill -%s 返回退出码 %d（可能权限不足或进程不存在）", sig, code)
 		}
 		return errors.New(msg)
 	}
@@ -1284,23 +1471,77 @@ func atoi(s string) int {
 func (t *TerminalService) watch(s *sshSession) {
 	code := 0
 	msg := ""
+	unexpected := false
 	if err := s.sess.Wait(); err != nil {
 		var exitErr *xssh.ExitError
 		if errors.As(err, &exitErr) {
 			code = exitErr.ExitStatus()
 		} else {
 			code = -1
+			// 网络中断 / 保活超时 / 客户端被关闭都会走到这里（不是正常退出码）
+			unexpected = true
 		}
 		msg = err.Error()
+	}
+	s.mu.Lock()
+	if s.manual {
+		unexpected = false
+	}
+	cwd := s.lastCwd
+	s.mu.Unlock()
+	if cwd != "" {
+		t.rememberCwd(s.serverKey, cwd)
 	}
 	// 先冲刷最后一批输出，避免 "terminal:exit" 抢在末尾数据之前到达前端
 	s.flushOutput()
 	application.Get().Event.Emit("terminal:exit", types.TerminalExit{
-		SessionID: s.id,
-		Code:      code,
-		Error:     msg,
+		SessionID:  s.id,
+		Code:       code,
+		Error:      msg,
+		Unexpected: unexpected,
 	})
 	t.removeSession(s.id)
+}
+
+// asyncLogWriter 把会话日志写入放到独立协程：flushOutputLocked 持着 outMu，
+// 若同步落盘（尤其日志轮转/慢磁盘），会拖慢同一会话的输出事件。
+// 队列满时丢弃该条日志，绝不阻塞终端输出。
+type asyncLogWriter struct {
+	w    *logx.RotatingWriter
+	ch   chan string
+	done chan struct{}
+}
+
+func newAsyncLogWriter(w *logx.RotatingWriter) *asyncLogWriter {
+	a := &asyncLogWriter{w: w, ch: make(chan string, 128), done: make(chan struct{})}
+	go func() {
+		defer close(a.done)
+		for s := range a.ch {
+			_, _ = a.w.Write([]byte(s))
+		}
+		_ = a.w.Close()
+	}()
+	return a
+}
+
+// Write enqueues a cleaned log chunk without blocking.
+func (a *asyncLogWriter) Write(s string) {
+	if a == nil || s == "" {
+		return
+	}
+	select {
+	case a.ch <- s:
+	default:
+	}
+}
+
+// Close flushes queued chunks and closes the underlying rotating file.
+func (a *asyncLogWriter) Close() {
+	if a == nil {
+		return
+	}
+	close(a.ch)
+	<-a.done
 }
 
 // outputWriter forwards SSH output chunks to the frontend.
@@ -1318,6 +1559,8 @@ const maxTailBytes = 32 * 1024
 const (
 	outputFlushInterval = 16 * time.Millisecond
 	outputFlushSize     = 64 * 1024
+	// maxOutputBuffer 单会话待发送输出上限（超出时丢弃最旧一半，防止内存无限增长）
+	maxOutputBuffer = 4 << 20
 )
 
 func (w *outputWriter) Write(p []byte) (int, error) {
@@ -1325,8 +1568,172 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	w.sess.appendTail(p)
+	w.sess.scanCwd(p)
 	w.sess.enqueueOutput(p)
 	return len(p), nil
+}
+
+// cwd OSC 序列前缀：ESC ] 7 ; file://
+var osc7Prefix = []byte("\x1b]7;file://")
+
+// scanCwd 从终端输出里提取 OSC 7 工作目录上报（ESC ] 7 ; file://host/path BEL
+// 或 ST）。序列可能跨数据块，用 1KB 滚动缓冲拼接后再解析。
+func (s *sshSession) scanCwd(p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	buf := append(s.cwdBuf, p...)
+	if len(buf) > 1024 {
+		buf = buf[len(buf)-1024:]
+	}
+	s.cwdBuf = append(s.cwdBuf[:0], buf...)
+	idx := bytes.LastIndex(s.cwdBuf, osc7Prefix)
+	if idx < 0 {
+		return
+	}
+	rest := s.cwdBuf[idx+len(osc7Prefix):]
+	end := bytes.IndexAny(rest, "\x07\x1b")
+	if end < 0 {
+		return
+	}
+	raw := string(rest[:end])
+	slash := strings.IndexByte(raw, '/')
+	if slash < 0 {
+		return
+	}
+	pth := raw[slash:]
+	if dec, err := url.PathUnescape(pth); err == nil {
+		pth = dec
+	}
+	// Windows 盘符路径（OpenSSH + PowerShell 上报 /C:/Users/...）：去掉前导斜杠
+	if len(pth) >= 3 && pth[0] == '/' &&
+		((pth[1] >= 'a' && pth[1] <= 'z') || (pth[1] >= 'A' && pth[1] <= 'Z')) && pth[2] == ':' {
+		pth = pth[1:]
+	}
+	if pth == "" {
+		return
+	}
+	s.lastCwd = pth
+}
+
+// openTerminalLog 按设置打开会话日志（自动落盘 + 按大小轮转）。
+func openTerminalLog(opts types.ConnectOptions, id string) *logx.RotatingWriter {
+	// 会话日志涉及明文落盘，默认关闭，由用户在设置中显式开启
+	if settings.GetString("terminal.logEnabled", "0") != "1" {
+		return nil
+	}
+	dir := strings.TrimSpace(settings.GetString("terminal.logDir", ""))
+	if dir == "" {
+		dir = logx.DefaultDir()
+	}
+	maxMB := settings.GetInt("terminal.logMaxMB", 8)
+	if maxMB <= 0 {
+		maxMB = 8
+	}
+	keep := settings.GetInt("terminal.logKeep", 5)
+	if keep <= 0 {
+		keep = 5
+	}
+	shortID := id
+	if len(shortID) > 8 {
+		shortID = shortID[len(shortID)-8:]
+	}
+	host := opts.Host
+	if opts.Port > 0 && opts.Port != 22 {
+		host = net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port))
+	}
+	name := fmt.Sprintf("%s@%s_%s_%s", opts.Username, host, time.Now().Format("20060102-150405"), shortID)
+	w, err := logx.New(dir, name, int64(maxMB)<<20, keep)
+	if err != nil {
+		// 开启日志却创建失败（目录不可写等）：记录原因，避免静默不落盘
+		log.Printf("创建会话日志失败: %v", err)
+		return nil
+	}
+	_, _ = w.Write([]byte(fmt.Sprintf(
+		"# Spark 终端会话日志\n# 时间: %s\n# 服务器: %s@%s:%d\n# 会话: %s\n\n",
+		time.Now().Format(time.RFC3339), opts.Username, opts.Host, opts.Port, id)))
+	return w
+}
+
+// LogDirectory 返回终端会话日志的存放目录（设置里的自定义目录或默认目录）。
+func (t *TerminalService) LogDirectory() string {
+	if dir := strings.TrimSpace(settings.GetString("terminal.logDir", "")); dir != "" {
+		return dir
+	}
+	return logx.DefaultDir()
+}
+
+// validateLogName 校验日志文件名，只允许当前目录下的 .log 文件（防路径穿越）。
+func validateLogName(name string) error {
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\\`) || !strings.HasSuffix(name, ".log") {
+		return errors.New("日志文件名无效")
+	}
+	return nil
+}
+
+// ListLogs 列出会话日志目录下的日志文件（按修改时间倒序）。
+func (t *TerminalService) ListLogs() ([]types.SessionLogFile, error) {
+	dir := t.LogDirectory()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []types.SessionLogFile{}, nil
+		}
+		return nil, err
+	}
+	out := make([]types.SessionLogFile, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, types.SessionLogFile{
+			Name:    e.Name(),
+			Size:    fi.Size(),
+			ModTime: fi.ModTime(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModTime.After(out[j].ModTime) })
+	return out, nil
+}
+
+// ReadLog 读取一个会话日志文件的内容（超过 2MB 时只返回末尾 2MB）。
+func (t *TerminalService) ReadLog(name string) (string, error) {
+	if err := validateLogName(name); err != nil {
+		return "", err
+	}
+	p := filepath.Join(t.LogDirectory(), name)
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	const maxRead = 2 << 20
+	if st, err := f.Stat(); err == nil && st.Size() > maxRead {
+		if _, err := f.Seek(st.Size()-maxRead, io.SeekStart); err != nil {
+			return "", err
+		}
+		b, err := io.ReadAll(f)
+		if err != nil {
+			return "", err
+		}
+		return "…（日志超过 2MB，仅显示末尾部分）\n\n" + string(b), nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxRead))
+	if err != nil {
+		return "", err
+	}
+	return strings.ToValidUTF8(string(b), ""), nil
+}
+
+// DeleteLog 删除一个会话日志文件。
+func (t *TerminalService) DeleteLog(name string) error {
+	if err := validateLogName(name); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(t.LogDirectory(), name))
 }
 
 // appendTail keeps a bounded copy of the most recent PTY output using a fixed
@@ -1382,6 +1789,13 @@ func (s *sshSession) enqueueOutput(p []byte) {
 		return
 	}
 	s.outBuf = append(s.outBuf, p...)
+	// 极端场景（前端长时间卡顿 / 事件发送受阻）下限制缓冲上限，丢弃最旧
+	// 一半数据而不是让内存无限增长
+	if len(s.outBuf) > maxOutputBuffer {
+		keep := maxOutputBuffer / 2
+		copy(s.outBuf, s.outBuf[len(s.outBuf)-keep:])
+		s.outBuf = s.outBuf[:keep]
+	}
 	if len(s.outBuf) >= outputFlushSize {
 		s.flushOutputLocked()
 	} else if s.outTimer == nil {
@@ -1408,6 +1822,11 @@ func (s *sshSession) flushOutputLocked() {
 	}
 	data := string(s.outBuf)
 	s.outBuf = s.outBuf[:0]
+	if s.logW != nil {
+		if clean := stripANSI(data); clean != "" {
+			s.logW.Write(clean)
+		}
+	}
 	application.Get().Event.Emit("terminal:output", types.TerminalOutput{
 		SessionID: s.id,
 		Data:      data,
@@ -1440,7 +1859,7 @@ func RecentOutput(id string, maxBytes int) string {
 	}
 	clean := stripANSI(raw)
 	if maxBytes > 0 && len(clean) > maxBytes {
-		clean = clean[len(clean)-maxBytes:]
+		clean = tailUTF8(clean, maxBytes)
 	}
 	return strings.TrimSpace(clean)
 }
@@ -1467,6 +1886,29 @@ func stripANSI(s string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// rememberCwd 记录某服务器最近的工作目录。
+func (t *TerminalService) rememberCwd(serverKey, cwd string) {
+	if serverKey == "" || cwd == "" {
+		return
+	}
+	t.cwdMu.Lock()
+	if t.lastCwd == nil {
+		t.lastCwd = make(map[string]string)
+	}
+	t.lastCwd[serverKey] = cwd
+	t.cwdMu.Unlock()
+}
+
+// lastCwdFor 返回某服务器最近的工作目录（没有记录时为空）。
+func (t *TerminalService) lastCwdFor(serverKey string) string {
+	if serverKey == "" {
+		return ""
+	}
+	t.cwdMu.Lock()
+	defer t.cwdMu.Unlock()
+	return t.lastCwd[serverKey]
 }
 
 func (t *TerminalService) ensureSessions() {
@@ -1507,6 +1949,9 @@ func (t *TerminalService) removeSession(id string) {
 		s.close()
 		// 会话关闭时一并关闭其所有端口转发 / SOCKS5 隧道
 		t.closeTunnelsFor(id)
+		if sessionClosedHook != nil {
+			sessionClosedHook(id)
+		}
 	}
 }
 
@@ -1527,8 +1972,15 @@ func (s *sshSession) close() error {
 	s.outMu.Lock()
 	s.outClosed = true
 	s.flushOutputLocked()
+	if s.logW != nil {
+		s.logW.Close()
+		s.logW = nil
+	}
 	s.outMu.Unlock()
 	s.kaOnce.Do(func() { close(s.stopKA) })
 	s.kaWg.Wait()
+	if s.client == nil {
+		return nil
+	}
 	return s.client.Close()
 }

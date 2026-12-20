@@ -16,6 +16,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -25,6 +26,7 @@ import (
 
 	"spark/app/model"
 	"spark/app/service/db"
+	"spark/app/service/secure"
 	"spark/app/service/types"
 
 	"github.com/coder/websocket"
@@ -33,7 +35,10 @@ import (
 )
 
 // RestService exposes an HTTP request proxy and REST request management to the frontend.
-type RestService struct{}
+type RestService struct {
+	stressMu     sync.Mutex
+	stressCancel context.CancelFunc
+}
 
 // ServiceName implements application.ServiceName.
 func (s *RestService) ServiceName() string { return "RestService" }
@@ -108,13 +113,20 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 
 	client := restClientFor(req.Insecure)
 
-	// 每次请求用 context 控制超时，共享客户端本身不设 Timeout：
-	// 流式响应需要一直读到结束，不能被整体超时掐断。
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	// 每次请求用 context 控制取消，共享客户端本身不设 Timeout。
+	// 超时只覆盖“等待响应头”阶段：拿到响应头后如果判定为流式响应，
+	// 需要一直读到流自然结束，不能被总时长掐断；非流式响应则继续用
+	// 剩余的超时控制响应体读取。
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(time.Duration(timeout)*time.Second, cancel)
 	ctxHandedOff := false
+	timerStopped := false
 	defer func() {
 		if !ctxHandedOff {
 			cancel()
+		}
+		if !timerStopped {
+			timer.Stop()
 		}
 	}()
 
@@ -173,6 +185,11 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 	}
 
 	for k, v := range req.Headers {
+		// Go 的 net/http 会忽略 Header 里的 Host，必须写 Request.Host 才生效
+		if strings.EqualFold(strings.TrimSpace(k), "Host") {
+			httpReq.Host = strings.TrimSpace(v)
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 	if contentType != "" {
@@ -193,16 +210,14 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 		}
 	}
 
-	// 检测是否为流式响应
-	// 1. Content-Type 显式声明为流式类型
-	// 2. Transfer-Encoding: chunked（很多流式 API 用 chunked + application/json 等方式）
+	// 检测是否为流式响应：只认 Content-Type 明确声明的流式类型。
+	// chunked 只是 HTTP/1.1 的传输分帧方式，Nginx 后面的普通 JSON/文本接口
+	// 也普遍是 chunked，按它判定会把正常的一次性响应误当成流式。
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	te := strings.ToLower(resp.Header.Get("Transfer-Encoding"))
 	isStreaming := strings.Contains(ct, "text/event-stream") ||
 		strings.Contains(ct, "application/x-ndjson") ||
 		strings.Contains(ct, "application/json-seq") ||
-		strings.Contains(ct, "multipart/x-mixed-replace") ||
-		strings.Contains(te, "chunked")
+		strings.Contains(ct, "multipart/x-mixed-replace")
 
 	headers := make(map[string]string, len(resp.Header))
 	for k := range resp.Header {
@@ -210,7 +225,10 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 	}
 
 	if isStreaming {
-		// 把取消权移交给流读取协程，读完/断开时再释放请求 context
+		// 流式响应不设整体超时：停掉等待响应头的计时器，把取消权移交给
+		// 流读取协程，读完/断开时再释放请求 context。
+		timer.Stop()
+		timerStopped = true
 		ctxHandedOff = true
 		streamID := startStream(resp.Body, cancel)
 		return types.RestResponse{
@@ -223,7 +241,8 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 		}
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	const maxResponseBody = 10 << 20
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	resp.Body.Close()
 	if err != nil {
 		return types.RestResponse{
@@ -233,12 +252,20 @@ func (s *RestService) Send(req types.RestRequest) types.RestResponse {
 			Error:      fmt.Sprintf("读取响应体失败: %v", err),
 		}
 	}
+	truncated := len(bodyBytes) > maxResponseBody
+	if truncated {
+		bodyBytes = bodyBytes[:maxResponseBody]
+	}
+	body := string(bodyBytes)
+	if truncated {
+		body += "\n\n…（响应体超过 10MB，已截断）"
+	}
 
 	return types.RestResponse{
 		Status:     resp.StatusCode,
 		StatusText: http.StatusText(resp.StatusCode),
 		Headers:    headers,
-		Body:       string(bodyBytes),
+		Body:       body,
 		Duration:   time.Since(start).Milliseconds(),
 	}
 }
@@ -1077,7 +1104,12 @@ func (s *RestService) SetFolderCommonHeaders(id uint, headersJSON string) error 
 	if id == 0 {
 		return errors.New("文件夹 ID 不能为空")
 	}
-	return db.GetDB().Model(&model.RestFolder{}).Where("id = ?", id).Update("common_headers", headersJSON).Error
+	// 直接按列更新不会触发模型 BeforeSave 钩子，这里显式加密落库
+	enc, err := secure.Encrypt(headersJSON)
+	if err != nil {
+		return err
+	}
+	return db.GetDB().Model(&model.RestFolder{}).Where("id = ?", id).Update("common_headers", enc).Error
 }
 
 // GetEffectiveCommonHeaders walks up the folder hierarchy and returns merged
@@ -1090,8 +1122,29 @@ func (s *RestService) GetEffectiveCommonHeaders(folderID uint) []types.KV {
 // Stress test
 // ---------------------------------------------------------------------------
 
+// StopStress 取消当前正在进行的压测（worker 检查到取消后尽快退出）。
+func (s *RestService) StopStress() {
+	s.stressMu.Lock()
+	cancel := s.stressCancel
+	s.stressCancel = nil
+	s.stressMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // StressTest runs a concurrent stress test with the given request.
 func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestResult {
+	fail := func(msg string) types.StressTestResult {
+		return types.StressTestResult{Error: msg, Statuses: map[string]int64{}}
+	}
+	rawURL := strings.TrimSpace(req.URL)
+	if rawURL == "" {
+		return fail("URL 不能为空")
+	}
+	if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fail("URL 无效：仅支持 http/https 且需包含主机地址")
+	}
 	if req.Concurrency <= 0 {
 		req.Concurrency = 1
 	}
@@ -1102,9 +1155,30 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 	if req.Total <= 0 {
 		req.Total = 1
 	}
+	// 结果逐条保存在内存里，总次数过大时直接吃满内存，这里设上限
+	if req.Total > 100000 {
+		req.Total = 100000
+	}
 	if req.Timeout <= 0 {
 		req.Timeout = 10
 	}
+
+	s.stressMu.Lock()
+	if s.stressCancel != nil {
+		s.stressMu.Unlock()
+		return fail("已有压测任务正在进行，请先停止")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stressCancel = cancel
+	s.stressMu.Unlock()
+	defer func() {
+		s.stressMu.Lock()
+		if s.stressCancel != nil {
+			s.stressCancel = nil
+		}
+		s.stressMu.Unlock()
+		cancel()
+	}()
 
 	type record struct {
 		statusCode int
@@ -1113,7 +1187,11 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 	}
 
 	var mu sync.Mutex
-	records := make([]record, 0, req.Total)
+	prealloc := req.Total
+	if prealloc > 4096 {
+		prealloc = 4096
+	}
+	records := make([]record, 0, prealloc)
 
 	var counter int32
 	var wg sync.WaitGroup
@@ -1132,6 +1210,9 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 		go func() {
 			defer wg.Done()
 			for {
+				if ctx.Err() != nil {
+					return
+				}
 				idx := atomic.AddInt32(&counter, 1)
 				if int(idx) > req.Total {
 					return
@@ -1143,10 +1224,10 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 					bodyReader = strings.NewReader(req.Body)
 				}
 
-				reqCtx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Timeout)*time.Second)
-				httpReq, err := http.NewRequestWithContext(reqCtx, method, req.URL, bodyReader)
+				reqCtx, reqCancel := context.WithTimeout(ctx, time.Duration(req.Timeout)*time.Second)
+				httpReq, err := http.NewRequestWithContext(reqCtx, method, rawURL, bodyReader)
 				if err != nil {
-					cancel()
+					reqCancel()
 					mu.Lock()
 					records = append(records, record{statusCode: 0, duration: time.Since(t0).Milliseconds(), success: false})
 					mu.Unlock()
@@ -1163,7 +1244,11 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 				resp, err := client.Do(httpReq)
 				dur := time.Since(t0).Milliseconds()
 				if err != nil {
-					cancel()
+					reqCancel()
+					// 用户主动停止导致的中断不计入失败
+					if ctx.Err() != nil {
+						return
+					}
 					mu.Lock()
 					records = append(records, record{statusCode: 0, duration: dur, success: false})
 					mu.Unlock()
@@ -1171,7 +1256,7 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 				}
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
-				cancel()
+				reqCancel()
 
 				mu.Lock()
 				records = append(records, record{statusCode: resp.StatusCode, duration: dur, success: resp.StatusCode < 500})
@@ -1181,6 +1266,7 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 	}
 
 	wg.Wait()
+	canceled := ctx.Err() != nil
 	elapsed := time.Since(start).Milliseconds()
 
 	// Statistics
@@ -1234,16 +1320,17 @@ func (s *RestService) StressTest(req types.StressTestRequest) types.StressTestRe
 	}
 
 	var qps float64
-	if elapsed > 0 {
-		qps = float64(req.Total) / (float64(elapsed) / 1000.0)
+	if elapsed > 0 && len(records) > 0 {
+		qps = float64(len(records)) / (float64(elapsed) / 1000.0)
 	}
 
 	return types.StressTestResult{
-		Total:    int64(req.Total),
+		Total:    int64(len(records)),
 		Success:  successCount,
 		Failure:  failureCount,
 		Duration: elapsed,
 		QPS:      math.Round(qps*100) / 100,
+		Canceled: canceled,
 		Latency: types.StressTestLatency{
 			Min: min,
 			Max: max,
@@ -1300,9 +1387,16 @@ func (s *RestService) WSConnect(ctx context.Context, req types.WSConnectRequest)
 		h.Set(k, v)
 	}
 
-	conn, resp, err := websocket.Dial(ctx, req.URL, &websocket.DialOptions{
-		HTTPHeader: h,
-	})
+	dialOpts := &websocket.DialOptions{HTTPHeader: h}
+	if req.Insecure {
+		// 与 HTTP 调试的"跳过证书校验"保持一致：自签 wss 也能连接
+		dialOpts.HTTPClient = &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // 用户显式开启
+			},
+		}
+	}
+	conn, resp, err := websocket.Dial(ctx, req.URL, dialOpts)
 	if err != nil {
 		return types.WSConnectResult{Error: err.Error()}
 	}

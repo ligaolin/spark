@@ -84,6 +84,14 @@ export function DeleteSite(id: number): $CancellablePromise<void> {
 }
 
 /**
+ * LastVisitedTarget 返回该链接所属站点最近一次实际访问的页面地址；
+ * 没有记录时返回空字符串。供内嵌标签/独立窗口打开前恢复当前页面。
+ */
+export function LastVisitedTarget(raw: string): $CancellablePromise<string> {
+    return $Call.ByID(1811601948, raw);
+}
+
+/**
  * ListAccounts returns the accounts of a link (passwords decrypted).
  */
 export function ListAccounts(linkID: number): $CancellablePromise<model$0.SiteAccount[] | null> {
@@ -136,9 +144,9 @@ export function MoveSite(id: number, newFolderID: number): $CancellablePromise<v
 
 /**
  * OpenInApp opens a URL in a new in-app window (its own top-level WebView).
- * 顶层导航不受 iframe 反嵌入头（X-Frame-Options / CSP frame-ancestors）限制，
- * 证书错误由全局 --ignore-certificate-errors 忽略，POST / WebSocket 等交互也都正常，
- * 是打开宝塔面板等管理后台最可靠的方式。
+ * 顶层导航不受 iframe 反嵌入头（X-Frame-Options / CSP frame-ancestors）限制；
+ * 地址走本地代理（跳过证书校验并支持 WebSocket），使自签站点、宝塔面板等
+ * 管理后台在没有全局 --ignore-certificate-errors 的情况下也能正常打开。
  * 同一链接只保留一个窗口：已存在时更新标题/地址并聚焦，避免重复开窗
  * （Wails「Multiple Windows」文档的最佳实践：给窗口命名 + GetByName 去重）。
  */

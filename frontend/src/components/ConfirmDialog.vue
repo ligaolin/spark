@@ -10,7 +10,7 @@
       <el-icon class="confirm-icon" :size="22" :color="danger ? '#f56c6c' : '#e6a23c'">
         <WarningFilled />
       </el-icon>
-      <div class="confirm-message" v-html="message" />
+      <div class="confirm-message">{{ message }}</div>
     </div>
     <template #footer>
       <el-button v-if="showCancel" @click="cancel">取消</el-button>
@@ -71,5 +71,8 @@ function onClose(v: boolean) {
   line-height: 1.8;
   word-break: break-all;
   user-select: text;
+  /* 消息可能包含远端返回的文件名/命令等多行文本，按纯文本保留换行，
+     绝不按 HTML 渲染（避免远端内容注入脚本） */
+  white-space: pre-line;
 }
 </style>

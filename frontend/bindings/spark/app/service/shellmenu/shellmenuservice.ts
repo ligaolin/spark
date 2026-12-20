@@ -25,6 +25,20 @@ export function Consume(): $CancellablePromise<$models.LaunchRequest | null> {
 }
 
 /**
+ * IsEnabled 报告右键菜单开关是否开启（默认开启）。
+ */
+export function IsEnabled(): $CancellablePromise<boolean> {
+    return $Call.ByID(3446874573);
+}
+
+/**
+ * SetEnabled 根据开关注册或移除资源管理器右键菜单，并持久化设置。
+ */
+export function SetEnabled(enabled: boolean): $CancellablePromise<void> {
+    return $Call.ByID(3247252557, enabled);
+}
+
+/**
  * SetPending stores a request for the frontend to consume on startup.
  */
 export function SetPending(r: $models.LaunchRequest | null): $CancellablePromise<void> {

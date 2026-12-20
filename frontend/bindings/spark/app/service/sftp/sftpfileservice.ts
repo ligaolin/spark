@@ -23,10 +23,24 @@ export function Archive(id: string, srcPath: string, dstPath: string): $Cancella
 }
 
 /**
+ * ArchiveMany 把同一目录下的多个条目压缩进同一个 .tar.gz 归档。
+ */
+export function ArchiveMany(id: string, srcPaths: string[] | null, dstPath: string): $CancellablePromise<void> {
+    return $Call.ByID(1186851041, id, srcPaths, dstPath);
+}
+
+/**
  * CancelSearch 请求取消指定 searchId 的搜索（尽力而为，已返回的结果仍有效）。
  */
 export function CancelSearch(searchID: string): $CancellablePromise<void> {
     return $Call.ByID(1706043266, searchID);
+}
+
+/**
+ * CancelTransfer 取消指定任务的传输（正在传输的文件立即中断，已传部分保留可供断点续传）。
+ */
+export function CancelTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(475428161, taskID);
 }
 
 /**
@@ -97,9 +111,10 @@ export function Disconnect(id: string): $CancellablePromise<void> {
 /**
  * Download copies a remote file or directory (recursively) to the local path.
  * Interrupted file transfers are resumed from the local file size.
+ * taskID 非空时可被 PauseTransfer / ResumeTransfer / CancelTransfer 控制。
  */
-export function Download(id: string, remotePath: string, localPath: string): $CancellablePromise<void> {
-    return $Call.ByID(1557144192, id, remotePath, localPath);
+export function Download(id: string, remotePath: string, localPath: string, taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(1557144192, id, remotePath, localPath, taskID);
 }
 
 /**
@@ -148,6 +163,14 @@ export function Owner(id: string, remotePath: string): $CancellablePromise<types
 }
 
 /**
+ * PauseTransfer 暂停指定任务的传输（在当前读写循环处阻塞等待继续）。
+ * 返回 false 表示后端没有找到对应的活动任务（可能已结束）。
+ */
+export function PauseTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(957336617, taskID);
+}
+
+/**
  * ReadBinary reads a remote file and returns its content as base64 (used by
  * the image/PDF preview), capped at fileutil.MaxPreviewSize.
  */
@@ -173,6 +196,13 @@ export function RelayTo(srcID: string, srcPath: string, targetID: number, destDi
 }
 
 /**
+ * ReleaseTransfer 释放任务控制块（批次结束后调用，避免注册表累积）。
+ */
+export function ReleaseTransfer(taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(288455550, taskID);
+}
+
+/**
  * Remove deletes a remote file or directory (recursively).
  */
 export function Remove(id: string, remotePath: string): $CancellablePromise<void> {
@@ -192,6 +222,13 @@ export function Rename(id: string, oldPath: string, newPath: string): $Cancellab
  */
 export function Replace(id: string, dir: string, pattern: string, replacement: string, mode: string, opts: types$0.SearchOptions): $CancellablePromise<types$0.ReplaceResult> {
     return $Call.ByID(2839754312, id, dir, pattern, replacement, mode, opts);
+}
+
+/**
+ * ResumeTransfer 继续被暂停的传输任务。
+ */
+export function ResumeTransfer(taskID: string): $CancellablePromise<boolean> {
+    return $Call.ByID(1505762920, taskID);
 }
 
 /**
@@ -221,13 +258,16 @@ export function Stat(id: string, remotePath: string): $CancellablePromise<types$
 /**
  * Upload copies a local file or directory (recursively) to the remote path.
  * Interrupted file transfers are resumed from the remote file size.
+ * taskID 非空时可被 PauseTransfer / ResumeTransfer / CancelTransfer 控制。
  */
-export function Upload(id: string, localPath: string, remotePath: string): $CancellablePromise<void> {
-    return $Call.ByID(74350177, id, localPath, remotePath);
+export function Upload(id: string, localPath: string, remotePath: string, taskID: string): $CancellablePromise<void> {
+    return $Call.ByID(74350177, id, localPath, remotePath, taskID);
 }
 
 /**
- * WriteFile overwrites a remote text file with the given content.
+ * WriteFile saves a remote text file atomically: writes to a temp file in the
+ * same directory then renames it over the target, so a dropped connection or
+ * partial write never truncates the original file to empty.
  */
 export function WriteFile(id: string, remotePath: string, content: string): $CancellablePromise<void> {
     return $Call.ByID(1914837457, id, remotePath, content);

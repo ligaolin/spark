@@ -4,9 +4,35 @@
 package fileutil
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
 	"regexp"
+	"sort"
 	"strings"
+
+	"spark/app/service/types"
 )
+
+// ReaderSHA256 计算 r 全部内容的 SHA-256（小写十六进制）。
+func ReaderSHA256(r io.Reader) (string, error) {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// FileSHA256 计算本地文件的 SHA-256（小写十六进制）。
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	return ReaderSHA256(f)
+}
 
 const (
 	// MaxContentSearchSize is the largest file (bytes) inspected during
@@ -27,6 +53,68 @@ type LineHit struct {
 	LineNo int
 	Line   string
 }
+
+// SortEntries 按「目录在前、文件在后，同类按名称不区分大小写自然排序」整理列表，
+// 让本地 / SFTP / FTP 与编辑器目录树保持一致的展示顺序。
+func SortEntries(entries []types.FileEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a.IsDir != b.IsDir {
+			return a.IsDir
+		}
+		return compareNaturalName(a.Name, b.Name) < 0
+	})
+}
+
+// compareNaturalName 大小写不敏感的自然排序：file2 排在 file10 前面。
+func compareNaturalName(a, b string) int {
+	la, lb := strings.ToLower(a), strings.ToLower(b)
+	i, j := 0, 0
+	for i < len(la) && j < len(lb) {
+		ca, cb := la[i], lb[j]
+		if isASCIIDigit(ca) && isASCIIDigit(cb) {
+			si, sj := i, j
+			for i < len(la) && isASCIIDigit(la[i]) {
+				i++
+			}
+			for j < len(lb) && isASCIIDigit(lb[j]) {
+				j++
+			}
+			na := strings.TrimLeft(la[si:i], "0")
+			nb := strings.TrimLeft(lb[sj:j], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+		i++
+		j++
+	}
+	if i < len(la) {
+		return 1
+	}
+	if j < len(lb) {
+		return -1
+	}
+	return 0
+}
+
+func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // IsBinary reports whether data looks binary by sampling for NUL bytes.
 func IsBinary(data []byte) bool {

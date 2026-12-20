@@ -170,14 +170,14 @@ const remoteBackend: FileBackend = {
     props.mode === 'sftp'
       ? (p, m) => SFTPFileService.Chmod(currentSessionId.value, p, m)
       : undefined,
-  upload: (l, r) =>
+  upload: (l, r, tid) =>
     props.mode === 'sftp'
-      ? SFTPFileService.Upload(currentSessionId.value, l, r)
-      : FTPFileService.Upload(currentSessionId.value, l, r),
-  download: (r, l, isDir) =>
+      ? SFTPFileService.Upload(currentSessionId.value, l, r, tid ?? '')
+      : FTPFileService.Upload(currentSessionId.value, l, r, tid ?? ''),
+  download: (r, l, isDir, tid) =>
     props.mode === 'sftp'
-      ? SFTPFileService.Download(currentSessionId.value, r, l)
-      : FTPFileService.Download(currentSessionId.value, r, l, !!isDir),
+      ? SFTPFileService.Download(currentSessionId.value, r, l, tid ?? '')
+      : FTPFileService.Download(currentSessionId.value, r, l, !!isDir, tid ?? ''),
   readFile: (p) =>
     props.mode === 'sftp'
       ? SFTPFileService.ReadFile(currentSessionId.value, p)
@@ -248,6 +248,9 @@ function optsFromConn(conn: SavedConnection): ConnectOptions {
     privateKey: conn.privateKey,
     passphrase: conn.passphrase,
     keyId: conn.keyId ?? 0,
+    useAgent: !!conn.useAgent,
+    agentSocket: conn.agentSocket || '',
+    certificate: conn.certificate || '',
     forwardAgent: conn.forwardAgent,
     jumpId: conn.jumpId ?? 0,
     defaultDir: conn.defaultDir,
@@ -280,6 +283,9 @@ async function onQuickConnect(opts: ConnectOptions, save: boolean) {
           privateKey: opts.privateKey,
           passphrase: opts.passphrase,
           keyId: opts.keyId || 0,
+          useAgent: !!opts.useAgent,
+          agentSocket: opts.agentSocket || '',
+          certificate: opts.certificate || '',
           forwardAgent: opts.forwardAgent,
           jumpId: opts.jumpId,
           defaultDir: opts.defaultDir || '',
@@ -356,7 +362,7 @@ async function uploadBatch(items: { path: string; name: string; isDir: boolean }
     label: items.length === 1 ? `上传 ${items[0].name}` : `上传 ${items.length} 项`,
     items: items.map((it) => ({
       name: it.isDir ? `${it.name}/` : it.name,
-      run: () => remoteBackend.upload(it.path, joinPath(remoteDir, it.name, '/')),
+      run: (tid) => remoteBackend.upload(it.path, joinPath(remoteDir, it.name, '/'), tid),
     })),
   })
   await remotePanel.value?.refresh()
@@ -436,7 +442,7 @@ async function downloadBatch(items: { path: string; name: string; isDir: boolean
     label: items.length === 1 ? `下载 ${items[0].name}` : `下载 ${items.length} 项`,
     items: items.map((it) => ({
       name: it.isDir ? `${it.name}/` : it.name,
-      run: () => remoteBackend.download(it.path, joinPath(dir, it.name, '/'), it.isDir),
+      run: (tid) => remoteBackend.download(it.path, joinPath(dir, it.name, '/'), it.isDir, tid),
     })),
     success: `下载完成，保存位置：${dir}`,
   })

@@ -45,6 +45,11 @@
                     </div>
                 </div>
             </el-popover>
+            <button class="head-btn" :disabled="!entries.length" title="导出 Markdown 对话" @click="exportMarkdown">
+                <el-icon>
+                    <Download />
+                </el-icon>
+            </button>
             <button class="head-btn" :disabled="!sessionId || running" title="新对话" @click="newConversation">
                 <el-icon>
                     <Plus />
@@ -71,6 +76,12 @@
                 <!-- 用户消息 -->
                 <div v-if="e.kind === 'user'" class="row end">
                     <div class="bubble user">{{ e.text }}</div>
+                    <button v-if="!running && i === lastUserIndex" class="mini user-edit" title="编辑后重发"
+                        @click="editLastUser">
+                        <el-icon>
+                            <EditPen />
+                        </el-icon>
+                    </button>
                 </div>
 
                 <!-- AI 消息：Markdown 渲染 -->
@@ -92,7 +103,38 @@
                                     <CopyDocument />
                                 </el-icon>
                             </button>
+                            <button v-if="!running && i === lastReplyVisibleIndex" class="mini" title="重新生成"
+                                @click="regenerate">
+                                <el-icon>
+                                    <Refresh />
+                                </el-icon>
+                            </button>
+                            <span v-if="e.meta" class="msg-meta">{{ e.meta }}</span>
                         </div>
+                    </div>
+                </div>
+
+                <!-- 思考过程（可折叠） -->
+                <div v-else-if="e.kind === 'reasoning'" class="row">
+                    <div class="avatar reasoning-avatar">
+                        <el-icon>
+                            <MagicStick />
+                        </el-icon>
+                    </div>
+                    <div class="reasoning">
+                        <div class="reasoning-head" @click="e.collapsed = !e.collapsed">
+                            <el-icon class="exec-caret">
+                                <ArrowRight v-if="e.collapsed" />
+                                <ArrowDown v-else />
+                            </el-icon>
+                            <span>思考过程{{ e.durationMs ? ` · ${(e.durationMs / 1000).toFixed(1)}s` : '' }}</span>
+                            <button class="mini reasoning-copy" title="复制思考过程" @click.stop="copyText(e.text)">
+                                <el-icon>
+                                    <CopyDocument />
+                                </el-icon>
+                            </button>
+                        </div>
+                        <pre v-show="!e.collapsed" class="reasoning-body">{{ e.text }}</pre>
                     </div>
                 </div>
 
@@ -126,6 +168,7 @@
                         </div>
                         <pre v-if="e.output" class="exec-output mono">{{ e.output }}</pre>
                         <div v-else-if="e.status === 'running'" class="exec-running">执行中…</div>
+                        <div v-else-if="e.status === 'interrupted'" class="exec-running">上次执行被中断（会话已结束）</div>
                     </div>
                 </div>
             </template>
@@ -162,7 +205,7 @@
             <div v-if="pending.ask.why" class="exec-why">{{ pending.ask.why }}</div>
             <div v-if="pending.ask.reason" class="exec-reason">{{ pending.ask.reason }}</div>
             <el-input v-model="pending.edited" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
-                class="ask-input" @keydown.enter.exact.prevent="approve" />
+                class="ask-input" @keydown.enter.exact="onAskEnter" />
             <div class="ask-actions">
                 <el-button size="small" type="primary" @click="approve">批准执行</el-button>
                 <el-button size="small" @click="reject">拒绝</el-button>
@@ -171,20 +214,50 @@
 
         <!-- 输入区 -->
         <div class="composer">
+            <div v-if="editingLast" class="edit-hint">
+                <span>正在编辑上一条消息，发送后将替换原消息并重新生成</span>
+                <button class="mini" title="取消编辑" @click="cancelEdit">取消</button>
+            </div>
             <el-input v-model="input" type="textarea" :autosize="{ minRows: 1, maxRows: 6 }" resize="none"
                 :placeholder="sessionId ? '描述你的目标，Enter 发送，Shift+Enter 换行' : '请先连接 SSH 会话'"
-                :disabled="!sessionId" @keydown.enter.exact.prevent="send" />
+                :disabled="!sessionId" @keydown.enter.exact="onSendEnter" />
             <div class="composer-bar">
                 <el-select v-model="model" size="small" class="ai-model" filterable allow-create default-first-option
-                    placeholder="选择模型" title="模型" @change="onModelChange">
+                    placeholder="选择模型" title="当前会话使用的模型（仅影响本会话）" @change="onModelChange">
                     <el-option v-for="m in modelOptions" :key="m" :label="m" :value="m" />
                 </el-select>
-                <el-select v-model="authMode" size="small" class="ai-auth" :disabled="running" title="授权模式">
+                <el-select v-model="authMode" size="small" class="ai-auth" title="授权模式（运行中也可切换）"
+                    @change="onAuthChange">
                     <el-option label="仅可查看" value="ask" />
                     <el-option label="敏感操作询问" value="sensitive" />
                     <el-option label="完全授权" value="full" />
                 </el-select>
+                <el-popover v-model:visible="ctxVisible" placement="top-end" :width="270" trigger="click">
+                    <template #reference>
+                        <button class="ctx-btn" title="引用上下文（当前目录 / 终端最近输出 / 选中文本）">
+                            <el-icon>
+                                <DocumentCopy />
+                            </el-icon>
+                            <span>引用</span>
+                        </button>
+                    </template>
+                    <div class="ctx-menu">
+                        <button class="ctx-item" :disabled="ctxLoading || !sessionId" @click="insertContext('cwd')">
+                            插入当前目录
+                        </button>
+                        <button class="ctx-item" :disabled="ctxLoading || !sessionId" @click="insertContext('output')">
+                            插入终端最近输出
+                        </button>
+                        <button class="ctx-item" :disabled="!selectedTerminalText || !sessionId"
+                            @click="insertContext('selection')">
+                            插入选中文本{{ selectedTerminalText ? `（${selectedTerminalText.length} 字）` : '（终端未选中）' }}
+                        </button>
+                    </div>
+                </el-popover>
                 <span class="bar-spacer" />
+                <el-button v-if="canContinue" size="small" text :disabled="running" @click="continueTurn">
+                    继续
+                </el-button>
                 <el-button size="small" text :disabled="!entries.length" @click="clear">清空</el-button>
                 <button v-if="running" class="send stop" title="停止" @click="stop">
                     <el-icon>
@@ -218,19 +291,24 @@ import {
     Plus,
     EditPen,
     Delete,
+    Refresh,
+    Download,
 } from '@element-plus/icons-vue'
 import { MdPreview } from 'md-editor-v3'
 import 'md-editor-v3/lib/style.css'
-import { AgentService, AIService, TerminalService, EVENTS, type AgentAsk, type AgentConversationInfo, type AgentDone, type AgentOutput, type AgentReply, type AgentStep } from '../utils/wails'
+import { AgentService, AIService, TerminalService, EVENTS, type AgentAsk, type AgentContextInfo, type AgentConversationInfo, type AgentDone, type AgentOutput, type AgentReasoning, type AgentReply, type AgentStep, type TokenUsage } from '../utils/wails'
 import { showConfirmDialog, showInputDialog } from '../utils/dialog'
 import { useSettingsStore } from '../stores/settings'
+import { useTerminalStore } from '../stores/terminal'
 
 const props = defineProps<{ sessionId: string }>()
 
 const settings = useSettingsStore()
+const terminalStore = useTerminalStore()
+const selectedTerminalText = computed(() => terminalStore.selectionByTab[terminalStore.activeKey] ?? '')
 const mdTheme = computed(() => (settings.theme === 'dark' ? 'dark' : 'light'))
 
-type ExecStatus = 'pending' | 'running' | 'done' | 'rejected' | 'blocked'
+type ExecStatus = 'pending' | 'running' | 'done' | 'rejected' | 'blocked' | 'interrupted'
 
 type ExecEntry = {
     kind: 'exec'
@@ -245,10 +323,12 @@ type ExecEntry = {
     startedAt?: number
     endedAt?: number
 }
-type ReplyEntry = { kind: 'reply'; text: string; streaming: boolean }
+type ReplyEntry = { kind: 'reply'; text: string; streaming: boolean; meta?: string }
+type ReasoningEntry = { kind: 'reasoning'; step: number; text: string; durationMs: number; collapsed: boolean }
 type Entry =
     | { kind: 'user'; text: string }
     | ReplyEntry
+    | ReasoningEntry
     | { kind: 'notice'; text: string; error?: boolean }
     | ExecEntry
 
@@ -260,8 +340,16 @@ const suggestions = [
     '内存占用最高的 5 个进程',
 ]
 
-const authMode = ref<'ask' | 'sensitive' | 'full'>('sensitive')
-const model = ref('')
+const authModes = reactive<Record<string, 'ask' | 'sensitive' | 'full'>>({})
+const authMode = computed<'ask' | 'sensitive' | 'full'>({
+    get: () => authModes[props.sessionId] || 'sensitive',
+    set: (v) => {
+        if (props.sessionId) authModes[props.sessionId] = v
+    },
+})
+// 模型按会话覆盖，不影响全局默认模型；同时按服务器记住上次选择
+const globalModel = ref('')
+const sessionModels = reactive<Record<string, string>>({})
 // 模型列表从供应商 /models 接口动态获取（不内置）
 const modelList = ref<string[]>([])
 const modelOptions = computed<string[]>(() => {
@@ -270,6 +358,7 @@ const modelOptions = computed<string[]>(() => {
     return list
 })
 const input = ref('')
+const editingLast = ref(false)
 
 const histories = reactive<Record<string, Entry[]>>({})
 const runningBySession = reactive<Record<string, boolean>>({})
@@ -277,6 +366,7 @@ const pendingBySession = reactive<Record<string, { ask: AgentAsk; edited: string
 // 正在思考的提示文案（thinking 事件带过来的说明）
 const thinkingBySession = reactive<Record<string, string | null>>({})
 const startedBySession = reactive<Record<string, number>>({})
+const canContinueBySession = reactive<Record<string, boolean>>({})
 
 const scrollRef = ref<HTMLElement | null>(null)
 const stick = ref(true)
@@ -286,6 +376,19 @@ const entries = computed<Entry[]>(() => histories[props.sessionId] ?? [])
 const running = computed(() => !!runningBySession[props.sessionId])
 const pending = computed(() => pendingBySession[props.sessionId] ?? null)
 const canSend = computed(() => input.value.trim().length > 0 && !running.value && !!props.sessionId)
+const canContinue = computed(() => !running.value && !!canContinueBySession[props.sessionId])
+
+const lastUserIndex = computed(() => {
+    const list = entries.value
+    for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].kind === 'user') return i
+    }
+    return -1
+})
+const lastReplyVisibleIndex = computed(() => {
+    const list = entries.value
+    return list.length > 0 && list[list.length - 1].kind === 'reply' ? list.length - 1 : -1
+})
 
 const thinkingLabel = ref('')
 let thinkingTimer: ReturnType<typeof setInterval> | null = null
@@ -327,6 +430,26 @@ function scrollToLatest(force = false) {
 // ---------- 历史对话（按服务器持久化） ----------
 
 const serverKey = ref('')
+
+function persistedModelKey(): string {
+    return serverKey.value ? `spark:ai:model:${serverKey.value}` : ''
+}
+function persistedSessionModel(): string {
+    const k = persistedModelKey()
+    if (!k) return ''
+    try {
+        return localStorage.getItem(k) || ''
+    } catch {
+        return ''
+    }
+}
+const model = computed<string>({
+    get: () => sessionModels[props.sessionId] || persistedSessionModel() || globalModel.value,
+    set: (v: string) => {
+        if (props.sessionId) sessionModels[props.sessionId] = v
+    },
+})
+
 const activeConvId = ref(0)
 const conversations = ref<AgentConversationInfo[]>([])
 const historyVisible = ref(false)
@@ -338,8 +461,16 @@ function restoreTranscript(sid: string, json: string) {
     try {
         const list = JSON.parse(json) as Entry[]
         if (!Array.isArray(list)) return
-        // 恢复时清掉流式标记，避免出现不会结束的光标
-        histories[sid] = list.map((e) => (e.kind === 'reply' ? { ...e, streaming: false } : e))
+        // 恢复时清掉流式标记，避免出现不会结束的光标；
+        // 上次会话结束时仍未完成的命令标记为已中断，避免一直停留在"执行中/待确认"
+        histories[sid] = list.map((e) => {
+            if (e.kind === 'reply') return { ...e, streaming: false }
+            if (e.kind === 'reasoning') return { ...e, collapsed: true }
+            if (e.kind === 'exec' && (e.status === 'running' || e.status === 'pending')) {
+                return { ...e, status: 'interrupted' as ExecStatus, collapsed: true }
+            }
+            return e
+        })
         scrollToLatest(true)
     } catch {
         /* 记录损坏时忽略，保留空对话 */
@@ -371,10 +502,14 @@ async function initSession() {
     if (!serverKey.value) {
         serverKey.value = await TerminalService.ServerKey(sid).catch(() => '')
     }
+    applySessionModel(sid)
     // 后端内存里已有当前对话（应用未重启）就直接恢复；否则取该服务器最近一条
     try {
         const active = await AgentService.ActiveConversation(sid)
-        if (active.serverKey) serverKey.value = active.serverKey
+        if (active.serverKey) {
+            serverKey.value = active.serverKey
+            applySessionModel(sid)
+        }
         if (active.id) {
             activeConvId.value = active.id
             if (!(histories[sid]?.length)) restoreTranscript(sid, active.transcript || '')
@@ -424,6 +559,8 @@ async function selectConversation(c: AgentConversationInfo, silent = false) {
         runningBySession[sid] = false
         pendingBySession[sid] = null
         thinkingBySession[sid] = null
+        canContinueBySession[sid] = false
+        editingLast.value = false
         restoreTranscript(sid, info.transcript || '')
         historyVisible.value = false
         void refreshConversations()
@@ -445,6 +582,8 @@ async function newConversation() {
     histories[sid] = []
     pendingBySession[sid] = null
     thinkingBySession[sid] = null
+    canContinueBySession[sid] = false
+    editingLast.value = false
     historyVisible.value = false
     input.value = ''
 }
@@ -517,9 +656,36 @@ watch(() => props.sessionId, () => void initSession())
 
 // ---------- 操作 ----------
 
+function applySessionModel(sid: string) {
+    const m = sessionModels[sid] || persistedSessionModel() || globalModel.value
+    if (sid && m) AgentService.SetModel(sid, m).catch(() => undefined)
+}
+
 function onModelChange() {
-    // 同步到当前接口记录，避免设置页里显示的模型与终端用过的模型不一致
-    if (model.value) AIService.SetActiveModel(model.value).catch(() => undefined)
+    const sid = props.sessionId
+    const m = model.value
+    if (!sid || !m) return
+    // 仅覆盖本会话使用的模型，不改全局默认模型
+    sessionModels[sid] = m
+    const k = persistedModelKey()
+    if (k) {
+        try {
+            localStorage.setItem(k, m)
+        } catch {
+            /* 忽略存储失败 */
+        }
+    }
+    AgentService.SetModel(sid, m).catch(() => undefined)
+}
+
+async function onAuthChange() {
+    if (!props.sessionId) return
+    try {
+        // 无论是否在运行都同步到后端；运行中会立刻对后续步骤/待确认命令生效
+        await AgentService.SetAuthMode(props.sessionId, authMode.value)
+    } catch (e: any) {
+        ElMessage.error(`切换授权模式失败：${e?.message || e}`)
+    }
 }
 
 async function copyText(text: string) {
@@ -537,6 +703,31 @@ function sendSuggestion(text: string) {
     void send()
 }
 
+// 中文输入法选词时的回车（isComposing / keyCode 229）不能触发发送或批准
+function isImeComposing(e: KeyboardEvent): boolean {
+    return e.isComposing || e.keyCode === 229
+}
+
+function onSendEnter(e: KeyboardEvent) {
+    if (isImeComposing(e)) return
+    e.preventDefault()
+    void send()
+}
+
+function onAskEnter(e: KeyboardEvent) {
+    if (isImeComposing(e)) return
+    e.preventDefault()
+    void approve()
+}
+
+function startRunningUi(sid: string, label: string) {
+    runningBySession[sid] = true
+    startedBySession[sid] = Date.now()
+    thinkingBySession[sid] = label
+    canContinueBySession[sid] = false
+    pendingBySession[sid] = null
+}
+
 async function send() {
     const text = input.value.trim()
     if (!text || running.value) return
@@ -544,17 +735,155 @@ async function send() {
         ElMessage.warning('请先连接 SSH 会话')
         return
     }
-    push(props.sessionId, { kind: 'user', text })
+    const sid = props.sessionId
+    const wasEditing = editingLast.value
+    editingLast.value = false
+    if (wasEditing) {
+        const idx = lastUserIndex.value
+        if (idx >= 0) {
+            histories[sid] = entries.value.slice(0, idx)
+        }
+    }
+    push(sid, { kind: 'user', text })
     input.value = ''
-    runningBySession[props.sessionId] = true
-    startedBySession[props.sessionId] = Date.now()
-    thinkingBySession[props.sessionId] = '正在思考'
+    startRunningUi(sid, '正在思考')
     try {
-        await AgentService.Send(props.sessionId, text, authMode.value)
+        if (model.value) await AgentService.SetModel(sid, model.value).catch(() => undefined)
+        if (wasEditing) await AgentService.RetryWith(sid, text)
+        else await AgentService.Send(sid, text, authMode.value)
     } catch (e: any) {
-        runningBySession[props.sessionId] = false
-        thinkingBySession[props.sessionId] = null
-        push(props.sessionId, { kind: 'notice', text: `⚠️ ${e?.message || e}`, error: true })
+        runningBySession[sid] = false
+        thinkingBySession[sid] = null
+        push(sid, { kind: 'notice', text: `⚠️ ${e?.message || e}`, error: true })
+    }
+}
+
+function editLastUser() {
+    if (running.value) return
+    const idx = lastUserIndex.value
+    if (idx < 0) return
+    const e = entries.value[idx]
+    if (e.kind !== 'user') return
+    input.value = e.text
+    editingLast.value = true
+}
+
+function cancelEdit() {
+    editingLast.value = false
+    input.value = ''
+}
+
+async function regenerate() {
+    const sid = props.sessionId
+    if (!sid || running.value) return
+    const idx = lastUserIndex.value
+    if (idx < 0) return
+    // 只保留到用户消息，后面的回答/命令/提示都重新生成
+    histories[sid] = entries.value.slice(0, idx + 1)
+    editingLast.value = false
+    startRunningUi(sid, '正在重新生成')
+    try {
+        if (model.value) await AgentService.SetModel(sid, model.value).catch(() => undefined)
+        await AgentService.Retry(sid)
+    } catch (e: any) {
+        runningBySession[sid] = false
+        thinkingBySession[sid] = null
+        push(sid, { kind: 'notice', text: `⚠️ ${e?.message || e}`, error: true })
+    }
+}
+
+async function continueTurn() {
+    const sid = props.sessionId
+    if (!sid || running.value) return
+    const list = histories[sid]
+    if (list && list.length) {
+        const last = list[list.length - 1]
+        if (last.kind === 'notice' && last.error) list.pop()
+    }
+    startRunningUi(sid, '正在继续')
+    try {
+        if (model.value) await AgentService.SetModel(sid, model.value).catch(() => undefined)
+        await AgentService.Continue(sid)
+    } catch (e: any) {
+        runningBySession[sid] = false
+        thinkingBySession[sid] = null
+        push(sid, { kind: 'notice', text: `⚠️ ${e?.message || e}`, error: true })
+    }
+}
+
+// ---------- 引用上下文 / 导出 ----------
+
+const ctxVisible = ref(false)
+const ctxLoading = ref(false)
+
+function appendInput(snippet: string) {
+    const base = (input.value || '').replace(/\s+$/, '')
+    input.value = base ? `${base}\n${snippet}` : snippet.trim()
+}
+
+async function insertContext(kind: 'cwd' | 'output' | 'selection') {
+    if (!props.sessionId) return
+    if (kind === 'selection') {
+        const sel = selectedTerminalText.value
+        if (!sel) {
+            ElMessage.info('请先在终端里选中文本')
+            return
+        }
+        appendInput(`【选中的终端文本】\n\`\`\`\`\n${sel}\n\`\`\`\``)
+        ctxVisible.value = false
+        return
+    }
+    ctxLoading.value = true
+    try {
+        const info: AgentContextInfo = await AgentService.ContextInfo(props.sessionId)
+        if (kind === 'cwd') {
+            appendInput(`当前目录：${info.cwd || '未知'}`)
+        } else {
+            const out = (info.recentOutput || '').trim()
+            if (!out) {
+                ElMessage.info('终端最近没有输出可引用')
+                return
+            }
+            appendInput(`【终端最近输出】\n\`\`\`\`\n${out}\n\`\`\`\``)
+        }
+        ctxVisible.value = false
+    } catch (e: any) {
+        ElMessage.error(`获取终端上下文失败：${e?.message || e}`)
+    } finally {
+        ctxLoading.value = false
+    }
+}
+
+function buildMarkdown(): string {
+    const lines: string[] = ['# Spark AI 对话', '']
+    for (const e of entries.value) {
+        if (e.kind === 'user') {
+            lines.push('## 用户', '', e.text, '')
+        } else if (e.kind === 'reply') {
+            lines.push('## AI 助手', '', e.text, '')
+            if (e.meta) lines.push(`> ${e.meta}`, '')
+        } else if (e.kind === 'reasoning') {
+            lines.push('<details><summary>思考过程</summary>', '', '````', e.text, '````', '', '</details>', '')
+        } else if (e.kind === 'notice') {
+            lines.push(`> ${e.text}`, '')
+        } else if (e.kind === 'exec') {
+            lines.push(`### 命令${e.reason ? `：${e.reason}` : ''}`, '', '```bash', e.command, '```', '')
+            if (e.why) lines.push(`> ${e.why}`, '')
+            lines.push(`状态：${statusText(e)}`, '')
+            if (e.output) lines.push('```', e.output, '```', '')
+        }
+    }
+    return lines.join('\n')
+}
+
+async function exportMarkdown() {
+    if (!entries.value.length) return
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+    try {
+        const path = await AgentService.ExportMarkdown(`spark-ai-${stamp}.md`, buildMarkdown())
+        if (path) ElMessage.success(`已导出到 ${path}`)
+    } catch (e: any) {
+        ElMessage.error(`导出失败：${e?.message || e}`)
     }
 }
 
@@ -586,6 +915,8 @@ async function clear() {
     runningBySession[props.sessionId] = false
     pendingBySession[props.sessionId] = null
     thinkingBySession[props.sessionId] = null
+    canContinueBySession[props.sessionId] = false
+    editingLast.value = false
     await AgentService.Clear(props.sessionId).catch(() => undefined)
     activeConvId.value = 0
     await refreshConversations()
@@ -617,6 +948,8 @@ function statusText(e: ExecEntry): string {
             return '已拒绝'
         case 'blocked':
             return '已被规则拦截'
+        case 'interrupted':
+            return '已中断'
         case 'done': {
             const base = e.exitCode === null ? '完成' : `exit=${e.exitCode}`
             if (e.startedAt && e.endedAt) {
@@ -631,7 +964,7 @@ function statusText(e: ExecEntry): string {
 function statusClass(e: ExecEntry): string {
     if (e.status === 'rejected' || e.status === 'blocked') return 'bad'
     if (e.status === 'done' && e.exitCode !== 0) return 'bad'
-    if (e.status === 'pending') return 'warn'
+    if (e.status === 'pending' || e.status === 'interrupted') return 'warn'
     if (e.status === 'running') return 'run'
     return ''
 }
@@ -688,6 +1021,8 @@ function onStep(evt: any) {
             break
         case 'running': {
             thinkingBySession[sid] = null
+            // 运行中切换授权模式后后端可能直接放行了待确认命令，清掉残留确认框
+            pendingBySession[sid] = null
             const e = lastExec(sid)
             if (e) {
                 e.status = 'running'
@@ -746,6 +1081,42 @@ function onOutput(evt: any) {
     scrollToLatest()
 }
 
+// agent:reasoning —— 一步的思考过程（一次性给出，默认折叠）
+function onReasoning(evt: any) {
+    const d = evt?.data as AgentReasoning | undefined
+    if (!d?.sessionId || !d.text) return
+    const sid = d.sessionId
+    thinkingBySession[sid] = null
+    const entry: ReasoningEntry = {
+        kind: 'reasoning',
+        step: d.step,
+        text: d.text,
+        durationMs: d.durationMs || 0,
+        collapsed: true,
+    }
+    const list = ensure(sid)
+    // 流式回答的气泡已经先显示了：把思考过程插到它前面
+    if (list.length > 0 && list[list.length - 1].kind === 'reply') {
+        list.splice(list.length - 1, 0, entry)
+    } else {
+        list.push(entry)
+    }
+    scrollToLatest()
+}
+
+function formatTurnMeta(sid: string, usage?: TokenUsage | null): string {
+    const parts: string[] = []
+    const started = startedBySession[sid]
+    if (started) {
+        const secs = (Date.now() - started) / 1000
+        parts.push(`耗时 ${secs.toFixed(1)}s`)
+    }
+    if (usage && (usage.totalTokens || usage.promptTokens || usage.completionTokens)) {
+        parts.push(`输入 ${usage.promptTokens} / 输出 ${usage.completionTokens} tokens`)
+    }
+    return parts.join(' · ')
+}
+
 function onDone(evt: any) {
     const d = evt?.data as AgentDone | undefined
     if (!d?.sessionId) return
@@ -755,6 +1126,15 @@ function onDone(evt: any) {
     thinkingBySession[sid] = null
     const last = lastReply(sid)
     if (last) last.streaming = false
+    // 把本轮耗时 / token 用量挂到最后一条回答上（没有回答则作为低调提示）
+    const meta = formatTurnMeta(sid, d.usage)
+    delete startedBySession[sid]
+    if (meta) {
+        if (last) last.meta = meta
+        else if (!d.error) push(sid, { kind: 'notice', text: meta })
+    }
+    canContinueBySession[sid] =
+        !!d.error || d.summary === '已取消' || d.summary === 'SSH 会话已断开'
     if (d.error) {
         push(sid, { kind: 'notice', text: `⚠️ ${d.error}`, error: true })
     } else if (d.summary && d.summary !== '已取消' && d.summary !== '已由用户取消') {
@@ -766,7 +1146,10 @@ function onDone(evt: any) {
 
 onMounted(() => {
     AIService.GetConfig()
-        .then((cfg) => { model.value = cfg.model })
+        .then((cfg) => {
+            globalModel.value = cfg.model
+            if (props.sessionId) applySessionModel(props.sessionId)
+        })
         .catch(() => undefined)
     AIService.ListModels()
         .then((ids) => {
@@ -777,6 +1160,7 @@ onMounted(() => {
     unsubs.push(Events.On(EVENTS.agentStep, onStep))
     unsubs.push(Events.On(EVENTS.agentAsk, onAsk))
     unsubs.push(Events.On(EVENTS.agentOutput, onOutput))
+    unsubs.push(Events.On(EVENTS.agentReasoning, onReasoning))
     unsubs.push(Events.On(EVENTS.agentDone, onDone))
     unsubs.push(Events.On(EVENTS.sessionClosed, (evt: any) => {
         const sid = evt?.data?.sessionId
@@ -786,6 +1170,9 @@ onMounted(() => {
             delete pendingBySession[sid]
             delete thinkingBySession[sid]
             delete startedBySession[sid]
+            delete canContinueBySession[sid]
+            delete sessionModels[sid]
+            delete authModes[sid]
             restoredSessions.delete(sid)
             // 历史记录留在数据库里，重连同一台服务器后还能找回
             if (sid === props.sessionId) {
@@ -796,6 +1183,11 @@ onMounted(() => {
         }
     }))
     void initSession()
+})
+
+watch(() => props.sessionId, () => {
+    editingLast.value = false
+    ctxVisible.value = false
 })
 
 // 只在对话进行中开启计时器更新「思考中（N s）」文案，闲着不占资源
@@ -1381,6 +1773,132 @@ onBeforeUnmount(() => {
     padding: 2px 0;
 }
 
+/* ---------- 思考过程 ---------- */
+
+.reasoning {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--border-color);
+    background: var(--hover-bg);
+    border-radius: 8px;
+    padding: 5px 8px;
+}
+
+.reasoning-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    user-select: none;
+}
+
+.reasoning-head .exec-caret {
+    margin-top: 0;
+}
+
+.reasoning-copy {
+    margin-left: auto;
+}
+
+.reasoning-body {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--text-muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+    font-family: var(--term-font);
+}
+
+.msg-meta {
+    margin-left: 4px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.user-edit {
+    align-self: center;
+    margin-left: 4px;
+    flex-shrink: 0;
+}
+
+/* ---------- 输入区扩展 ---------- */
+
+.edit-hint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: #e6a23c;
+    padding: 0 2px 4px;
+    border-bottom: 1px dashed var(--border-color);
+    margin-bottom: 4px;
+}
+
+.edit-hint .mini {
+    display: inline-flex;
+    align-items: center;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 1px 4px;
+}
+
+.ctx-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-secondary);
+    border-radius: 5px;
+    font-size: 11.5px;
+    padding: 2px 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    height: 24px;
+}
+
+.ctx-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+.ctx-menu {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ctx-item {
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.ctx-item:hover:not(:disabled) {
+    background: var(--hover-bg);
+    color: var(--accent);
+}
+
+.ctx-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
 /* ---------- 回到底部 ---------- */
 
 .to-bottom {
@@ -1473,16 +1991,22 @@ onBeforeUnmount(() => {
 .composer-bar {
     display: flex;
     align-items: center;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 4px 5px;
     padding-top: 2px;
 }
 
 .bar-spacer {
     flex: 1;
+    min-width: 0;
+}
+
+.ai-model {
+    width: 112px;
 }
 
 .ai-auth {
-    width: 118px;
+    width: 104px;
 }
 
 .send {

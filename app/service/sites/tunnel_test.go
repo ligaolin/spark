@@ -17,6 +17,27 @@ import (
 	"spark/app/service/sshlib"
 )
 
+func TestBuildTunnelSourceURL(t *testing.T) {
+	cases := []struct {
+		scheme, host string
+		port         int
+		path, want   string
+	}{
+		{"http", "1.2.3.4", 8888, "/entrance", "http://1.2.3.4:8888/entrance"},
+		{"http", "example.com", 80, "/", "http://example.com/"},
+		{"https", "example.com", 443, "/a?x=1", "https://example.com/a?x=1"},
+		{"https", "example.com", 8888, "/", "https://example.com:8888/"},
+		{"http", "::1", 8080, "/", "http://[::1]:8080/"},
+		{"https", "::1", 443, "/", "https://[::1]/"},
+	}
+	for _, c := range cases {
+		if got := buildTunnelSourceURL(c.scheme, c.host, c.port, c.path); got != c.want {
+			t.Errorf("buildTunnelSourceURL(%s, %s, %d, %s) = %q, want %q",
+				c.scheme, c.host, c.port, c.path, got, c.want)
+		}
+	}
+}
+
 // TestE2ETunnel 用真实 SSH 主机验证站点管理的「SSH 打开 / SSH 窗口打开」底层隧道：
 //
 //	SPARK_SITES_E2E_HOST=1.2.3.4 \

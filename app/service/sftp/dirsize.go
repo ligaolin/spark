@@ -4,9 +4,8 @@ import (
 	"strconv"
 	"strings"
 
+	"spark/app/service/sshlib"
 	"spark/app/service/types"
-
-	xssh "golang.org/x/crypto/ssh"
 )
 
 // DirSize returns the total apparent size of a remote directory tree. A
@@ -48,7 +47,7 @@ func (s *SFTPFileService) DirSize(id, remotePath string) (types.DirSizeInfo, err
 }
 
 // duSize runs `du -sb` on the server; ok=false means du is missing or failed.
-func duSize(client *xssh.Client, dir string) (int64, bool) {
+func duSize(client *sshlib.Client, dir string) (int64, bool) {
 	session, err := client.NewSession()
 	if err != nil {
 		return 0, false

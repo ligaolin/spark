@@ -4,6 +4,7 @@ package localterminal
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -14,6 +15,30 @@ func platformDefaultShell() string {
 		return v
 	}
 	return "/bin/sh"
+}
+
+// availableShells 探测 Unix 上可用的 shell：$SHELL 优先，再追加 PATH 中的常见 shell。
+func availableShells() []ShellOption {
+	out := make([]ShellOption, 0, 5)
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, ShellOption{ID: filepath.Base(p), Label: filepath.Base(p), Path: p})
+	}
+	add(platformDefaultShell())
+	for _, name := range []string{"bash", "zsh", "fish", "sh"} {
+		if p, err := exec.LookPath(name); err == nil {
+			add(p)
+		}
+	}
+	return out
 }
 
 // resolveShell 原样返回（Unix 下 exec.Command 自行走 PATH 解析）。

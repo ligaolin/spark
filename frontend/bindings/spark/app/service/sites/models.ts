@@ -15,8 +15,13 @@ export interface TunnelInfo {
     "target": string;
 
     /**
-     * 可在本机浏览器打开的 URL
+     * 可在本机浏览器打开的 URL（直连本地端口）
      */
     "localUrl": string;
+
+    /**
+     * 原始站点 URL（经本地代理打开时保留真实 Host）
+     */
+    "sourceUrl": string;
     "lastError"?: string;
 }

@@ -38,11 +38,41 @@ export function Clear(sessionID: string): $CancellablePromise<void> {
 }
 
 /**
+ * ContextInfo 返回「引用上下文」所需的当前目录与终端最近输出。
+ */
+export function ContextInfo(sessionID: string): $CancellablePromise<types$0.AgentContextInfo> {
+    return $Call.ByID(3689316111, sessionID);
+}
+
+/**
+ * Continue 从上次中断/失败的地方继续执行，不重复追加用户消息。
+ */
+export function Continue(sessionID: string): $CancellablePromise<void> {
+    return $Call.ByID(1791721929, sessionID);
+}
+
+/**
  * DeleteConversation removes a saved conversation; a live session using it is
  * detached so the next message starts a new record.
  */
 export function DeleteConversation(convID: number): $CancellablePromise<void> {
     return $Call.ByID(2399927388, convID);
+}
+
+/**
+ * ExportMarkdown 弹出保存对话框，把生成的 Markdown 对话导出到本地文件。
+ */
+export function ExportMarkdown(defaultName: string, content: string): $CancellablePromise<string> {
+    return $Call.ByID(3804129083, defaultName, content);
+}
+
+/**
+ * ForgetSession releases the in-memory conversation cache for a session whose
+ * terminal has closed. Persisted history remains in the database and is
+ * reloaded by serverKey, so nothing is lost.
+ */
+export function ForgetSession(sessionID: string): $CancellablePromise<void> {
+    return $Call.ByID(2690197363, sessionID);
 }
 
 /**
@@ -76,6 +106,20 @@ export function Respond(sessionID: string, approved: boolean, command: string): 
 }
 
 /**
+ * Retry 重新生成上一轮回答：回退到最近一条用户消息并重新执行。
+ */
+export function Retry(sessionID: string): $CancellablePromise<void> {
+    return $Call.ByID(1933697306, sessionID);
+}
+
+/**
+ * RetryWith 用修改后的文本替换最近一条用户消息并重新执行。
+ */
+export function RetryWith(sessionID: string, message: string): $CancellablePromise<void> {
+    return $Call.ByID(2334662598, sessionID, message);
+}
+
+/**
  * SaveTranscript stores the frontend-rendered entry list (JSON) so a restored
  * conversation looks exactly like the live one.
  */
@@ -96,4 +140,20 @@ export function SelectConversation(sessionID: string, convID: number): $Cancella
  */
 export function Send(sessionID: string, message: string, mode: string): $CancellablePromise<void> {
     return $Call.ByID(3760362678, sessionID, message, mode);
+}
+
+/**
+ * SetAuthMode 在对话运行中切换授权模式：后续每一步立即按新模式判定；
+ * 若当前正卡在等待确认且新模式不再要求确认（如切到「完全授权」且非硬阻断），
+ * 会自动放行该命令。
+ */
+export function SetAuthMode(sessionID: string, mode: string): $CancellablePromise<void> {
+    return $Call.ByID(585722877, sessionID, mode);
+}
+
+/**
+ * SetModel 设置当前会话使用的模型（只影响这个终端会话，不改全局默认模型）。
+ */
+export function SetModel(sessionID: string, modelName: string): $CancellablePromise<void> {
+    return $Call.ByID(2496986277, sessionID, modelName);
 }

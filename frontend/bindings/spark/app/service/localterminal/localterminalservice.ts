@@ -13,6 +13,17 @@
 // @ts-ignore: Unused imports
 import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as $models from "./models.js";
+
+/**
+ * AvailableShells 探测本机可用的 shell 列表；第一项即平台默认 shell。
+ */
+export function AvailableShells(): $CancellablePromise<$models.ShellOption[] | null> {
+    return $Call.ByID(94474264);
+}
+
 /**
  * Create spawns a local shell attached to a pseudo-terminal and returns a
  * new session id. shell 为空时使用平台默认 shell；可传 "powershell" 等覆盖。

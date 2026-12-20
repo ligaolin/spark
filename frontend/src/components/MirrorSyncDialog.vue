@@ -29,6 +29,11 @@
                 新增 <b>{{ newCount }}</b> · 更新 <b>{{ changedCount }}</b> · 多余 <b>{{ extraCount }}</b>
                 <span v-if="transferCount" class="ms-bytes">待传输 {{ formatSize(transferBytes) }}</span>
             </div>
+            <el-alert v-if="diff.warnings?.length" type="warning" :closable="false" show-icon class="ms-warnings">
+                <template #title>
+                    <div v-for="(w, i) in diff.warnings" :key="i">{{ w }}（不会删除该目录下的文件）</div>
+                </template>
+            </el-alert>
             <el-table v-if="items.length" ref="tableRef" :data="items" size="small" height="300"
                 @selection-change="onSelectionChange">
                 <el-table-column type="selection" width="36" />
@@ -200,8 +205,8 @@ async function execute() {
                 label: `镜像同步上传 ${uploads.length} 项`,
                 items: uploads.map((i) => ({
                     name: i.rel,
-                    run: () =>
-                        props.backend.upload(joinLocal(localDir.value, i.rel), joinPath(remoteDir.value.trim(), i.rel, '/')),
+                    run: (tid) =>
+                        props.backend.upload(joinLocal(localDir.value, i.rel), joinPath(remoteDir.value.trim(), i.rel, '/'), tid),
                 })),
             })
         }
@@ -212,11 +217,12 @@ async function execute() {
                 label: `镜像同步下载 ${downloads.length} 项`,
                 items: downloads.map((i) => ({
                     name: i.rel,
-                    run: () =>
+                    run: (tid) =>
                         props.backend.download(
                             joinPath(remoteDir.value.trim(), i.rel, '/'),
                             joinLocal(localDir.value, i.rel),
                             false,
+                            tid,
                         ),
                 })),
             })
@@ -275,6 +281,10 @@ async function execute() {
 .ms-bytes {
     margin-left: 10px;
     color: var(--text-muted);
+}
+
+.ms-warnings {
+    margin-bottom: 8px;
 }
 
 .ms-hint {

@@ -52,9 +52,17 @@ func OptionsFromSaved(cn model.SavedConnection) types.ConnectOptions {
 		UseKey:       cn.UseKey,
 		PrivateKey:   cn.PrivateKey,
 		Passphrase:   cn.Passphrase,
+		UseAgent:     cn.UseAgent,
+		AgentSocket:  cn.AgentSocket,
+		Certificate:  cn.Certificate,
 		ForwardAgent: cn.ForwardAgent,
 		JumpID:       cn.JumpID,
 		KeyID:        cn.KeyID,
+		ProxyType:    cn.ProxyType,
+		ProxyHost:    cn.ProxyHost,
+		ProxyPort:    cn.ProxyPort,
+		ProxyUser:    cn.ProxyUser,
+		ProxyPass:    cn.ProxyPass,
 	}
 }
 

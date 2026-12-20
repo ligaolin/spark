@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"spark/app/service/sshlib"
 	"spark/app/service/types"
 
 	xssh "golang.org/x/crypto/ssh"
@@ -61,7 +62,7 @@ func runE2E(t *testing.T, run fwRun, client *xssh.Client, dialHost string) {
 	svc.ensure()
 
 	// 注入一个会话：系统转发只用到底层 client 的命令通道，不涉及前端事件层
-	sess := &sshSession{id: keyID, client: client, stopKA: make(chan struct{})}
+	sess := &sshSession{id: keyID, client: &sshlib.Client{Client: client}, stopKA: make(chan struct{})}
 	svc.mu.Lock()
 	svc.sessions[keyID] = sess
 	svc.mu.Unlock()

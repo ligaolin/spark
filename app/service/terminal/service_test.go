@@ -1,8 +1,15 @@
 package terminal
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"spark/app/service/logx"
+	"spark/app/service/sshlib"
 )
 
 func TestParseServerInfo(t *testing.T) {
@@ -218,5 +225,87 @@ root 123 95.0  2.0 99999 88888 ?   R    11:00  5:00 some busy process
 	}
 	if p.PPID != 0 {
 		t.Errorf("ppid should be 0 in aux fallback, got %d", p.PPID)
+	}
+}
+
+func TestScanCwdOSC7(t *testing.T) {
+	s := &sshSession{}
+	// 完整序列一次到达
+	s.scanCwd([]byte("prompt$ \x1b]7;file://myhost/home/dev\x07"))
+	if s.lastCwd != "/home/dev" {
+		t.Fatalf("osc7 cwd = %q, want /home/dev", s.lastCwd)
+	}
+	// 序列跨数据块 + ST 终止符（ESC \）
+	s.scanCwd([]byte("\x1b]7;file://host/var/lo"))
+	if s.lastCwd != "/home/dev" {
+		t.Fatalf("partial sequence should not update cwd: %q", s.lastCwd)
+	}
+	s.scanCwd([]byte("g\x1b\\"))
+	if s.lastCwd != "/var/log" {
+		t.Fatalf("split osc7 cwd = %q, want /var/log", s.lastCwd)
+	}
+	// Windows 盘符路径去掉前导斜杠
+	s.scanCwd([]byte("\x1b]7;file://win/C:/Users/a\x07"))
+	if s.lastCwd != "C:/Users/a" {
+		t.Fatalf("windows osc7 cwd = %q, want C:/Users/a", s.lastCwd)
+	}
+}
+
+func TestAsyncLogWriterFlushesAndHandlesNil(t *testing.T) {
+	dir := t.TempDir()
+	w, err := logx.New(dir, "sess", 1<<20, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newAsyncLogWriter(w)
+	a.Write("hello\n")
+	a.Write("world\n")
+	// nil 接收者不应 panic（未开启会话日志时）
+	var nilW *asyncLogWriter
+	nilW.Write("ignored")
+	nilW.Close()
+	a.Close()
+	data, err := os.ReadFile(filepath.Join(dir, "sess.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "hello\nworld\n" {
+		t.Fatalf("log content = %q", string(data))
+	}
+}
+
+// 回归：保活探测失败回调若在保活协程内同步调用 close()，close 会等待 kaWg
+// （等待当前协程退出）而永久死锁。这里模拟 KeepAliveLoop 触发 onDead，
+// 断言会话能及时进入 closed 状态而不卡死。
+func TestKeepAliveDeadDoesNotDeadlock(t *testing.T) {
+	s := &sshSession{stopKA: make(chan struct{})}
+	s.kaWg.Add(1)
+	go func() {
+		defer s.kaWg.Done()
+		sshlib.KeepAliveLoop(
+			s.stopKA,
+			func() error { return errors.New("dead") },
+			time.Millisecond,
+			5*time.Millisecond,
+			1,
+			func() { go s.close() },
+		)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for !s.isClosed() {
+		select {
+		case <-deadline:
+			t.Fatal("session was not closed in time (keepalive onDead deadlock?)")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	// close 已设置 closed；再确认 kaWg 能在合理时间内退出
+	done := make(chan struct{})
+	go func() { s.kaWg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive goroutine did not exit after session closed")
 	}
 }

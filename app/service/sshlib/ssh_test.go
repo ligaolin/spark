@@ -204,6 +204,42 @@ func TestHostKeyLifecycle(t *testing.T) {
 	}
 }
 
+func TestParseKnownHostKeys(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := xssh.NewPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := fmt.Sprintf("example.com,[example.org]:2222 %s", strings.TrimSpace(string(xssh.MarshalAuthorizedKey(pub))))
+	// 各类畸形行都不应导致 panic：缺主机名、字段不足、未知密钥类型、带选项行
+	data := strings.Join([]string{
+		"# comment",
+		"",
+		"ssh-ed25519 AAAA-PLACEHOLDER extra", // keyIdx=0，曾被当作主机模式引发越界
+		"only-two-fields ssh-ed25519",
+		"example.net unknown-type AAAA",
+		"@cert-authority *.example.com ssh-ed25519 AAAA",
+		valid,
+	}, "\n")
+	got := parseKnownHostKeys([]byte(data))
+	if len(got) != 2 {
+		t.Fatalf("expected 2 entries, got %d: %+v", len(got), got)
+	}
+	byHost := map[string]HostKeyEntry{}
+	for _, e := range got {
+		byHost[e.Host] = e
+	}
+	if e, ok := byHost["example.com"]; !ok || e.Port != 22 || e.KeyType != pub.Type() || e.Fingerprint == "" {
+		t.Fatalf("unexpected example.com entry: %+v", byHost)
+	}
+	if e, ok := byHost["example.org"]; !ok || e.Port != 2222 {
+		t.Fatalf("unexpected example.org entry: %+v", byHost)
+	}
+}
+
 func TestProbeHostKey(t *testing.T) {
 	backupKnownHosts(t)
 	addr, pub, cleanup := startTestServer(t)

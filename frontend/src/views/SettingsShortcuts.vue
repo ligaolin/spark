@@ -5,7 +5,9 @@
       <el-button size="small" @click="resetAll">恢复全部默认</el-button>
     </div>
     <div class="sc-note">
-      终端内 <b>Ctrl+C</b> 在有选中文本时复制，无选中时发送中断信号；<b>Ctrl+V</b> 粘贴。
+      终端内的复制 / 粘贴 / 搜索快捷键可在下方「终端内快捷键」中自定义。
+      默认：<b>Ctrl+C</b> 有选中文本时复制、无选中时发送中断信号；<b>Ctrl+V</b> 粘贴；
+      <b>Ctrl+F</b> 搜索（全屏 TUI 程序内透传，改用 <b>Ctrl+Shift+F</b>）；
       同时保留 <b>Ctrl+Shift+C</b> / <b>Ctrl+Shift+V</b>（亦支持 Ctrl+Insert / Shift+Insert）。
     </div>
     <div class="sc-list">

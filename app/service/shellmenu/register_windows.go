@@ -3,6 +3,7 @@
 package shellmenu
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/sys/windows/registry"
@@ -47,6 +48,35 @@ func Register(exePath string) error {
 		}
 	}
 	return nil
+}
+
+// Unregister removes the Explorer context-menu entries written by Register.
+// Missing keys are ignored so the call is safe when the menu was never
+// registered or was already removed.
+func Unregister() error {
+	targets := []string{`*\shell`, `Directory\shell`, `Directory\Background\shell`, `Drive\shell`}
+	menus := []string{"Spark终端打开", "Spark编辑器打开"}
+	for _, class := range targets {
+		for _, name := range menus {
+			shellKey := fmt.Sprintf(`%s\%s`, class, name)
+			// 先删子键 \command，再删菜单键本身（RegDeleteKey 要求无子键）
+			if err := deleteRegKey(shellKey + `\command`); err != nil {
+				return err
+			}
+			if err := deleteRegKey(shellKey); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func deleteRegKey(keyPath string) error {
+	err := registry.DeleteKey(registry.CURRENT_USER, `Software\Classes\`+keyPath)
+	if err == nil || errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // writeShellKey 设置菜单项的显示名称与图标。

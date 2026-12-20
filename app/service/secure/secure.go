@@ -8,6 +8,7 @@ package secure
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -17,13 +18,18 @@ import (
 	"sync"
 )
 
-const prefix = "enc:"
+const (
+	prefix        = "enc:"
+	kdfSalt       = "spark-credential-key-v2"
+	kdfIterations = 120000
+)
 
 var (
-	mu     sync.Mutex
-	key    []byte
-	seed   string
-	hasKey bool
+	mu        sync.Mutex
+	key       []byte
+	legacyKey []byte
+	seed      string
+	hasKey    bool
 )
 
 // SetKeySeed sets the credential encryption key seed (e.g. a sync key).
@@ -46,12 +52,27 @@ func currentSeed() string {
 	if seed != "" {
 		return seed
 	}
+	// 优先使用系统钥匙串（Windows DPAPI 保护）里的随机主密钥；不可用时
+	// 退回机器码种子（保持旧行为，避免无法读写凭据）。
+	if s, err := keyringSeedValue(); err == nil && s != "" {
+		return "keyring:" + s
+	}
 	return machineID()
 }
 
 func recomputeLocked() {
-	sum := sha256.Sum256([]byte("spark-credential-key:" + currentSeed()))
-	key = sum[:]
+	s := currentSeed()
+	// 新格式用 PBKDF2 拉伸，降低用户自选同步密钥被离线暴力猜解的可行性；
+	// 随机 keyring 种子本身高熵，多花一点派生时间同样可以接受。
+	derived, err := pbkdf2.Key(sha256.New, s, []byte(kdfSalt), kdfIterations, 32)
+	if err != nil {
+		sum := sha256.Sum256([]byte("spark-credential-key:" + s))
+		derived = sum[:]
+	}
+	key = derived
+	// 兼容旧数据：旧版直接用单次 SHA-256 作为 AES 密钥
+	legacy := sha256.Sum256([]byte("spark-credential-key:" + s))
+	legacyKey = legacy[:]
 	hasKey = true
 }
 
@@ -118,9 +139,44 @@ func Decrypt(data string) (string, error) {
 		return "", errors.New("凭据数据不完整")
 	}
 	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
+	if plain, err := gcm.Open(nil, nonce, ct, nil); err == nil {
+		return string(plain), nil
+	}
+	// 兼容升级前的数据：旧数据用单次 SHA-256 派生密钥加密，先按当前种子
+	// 的旧派生方式尝试；解出来后下次保存会自动用新密钥重新加密。
+	mu.Lock()
+	lk := append([]byte(nil), legacyKey...)
+	explicitSeed := seed
+	mu.Unlock()
+	if plain, ok := decryptWithKey(lk, nonce, ct); ok {
+		return plain, nil
+	}
+	// 升级前没有 keyring 时，旧数据用机器码种子加密
+	if explicitSeed == "" {
+		legacySum := sha256.Sum256([]byte("spark-credential-key:" + machineID()))
+		if plain, ok := decryptWithKey(legacySum[:], nonce, ct); ok {
+			return plain, nil
+		}
+	}
+	return "", errors.New("凭据解密失败（密钥可能已变化）")
+}
+
+// decryptWithKey 用指定 AES 密钥尝试解密，失败返回 false。
+func decryptWithKey(k, nonce, ct []byte) (string, bool) {
+	if len(k) == 0 {
+		return "", false
+	}
+	block, err := aes.NewCipher(k)
+	if err != nil {
+		return "", false
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", false
+	}
 	plain, err := gcm.Open(nil, nonce, ct, nil)
 	if err != nil {
-		return "", errors.New("凭据解密失败（密钥可能已变化）")
+		return "", false
 	}
-	return string(plain), nil
+	return string(plain), true
 }

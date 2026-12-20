@@ -23,22 +23,33 @@ func KeepAliveLoop(
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	failures := 0
+	// pending 保存尚未返回的探针：probe（如 ssh SendRequest）不支持取消，
+	// 网络假死时旧探针会一直阻塞，因此同一时刻最多只允许一个在途探针，
+	// 避免每次 tick 都新起 goroutine 叠加泄漏。
+	var pending chan error
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
 		}
-		done := make(chan error, 1)
-		go func() { done <- probe() }()
+		if pending == nil {
+			ch := make(chan error, 1)
+			pending = ch
+			go func() { ch <- probe() }()
+		}
+		timer := time.NewTimer(replyTimeout)
 		var err error
 		select {
-		case err = <-done:
-		case <-time.After(replyTimeout):
+		case err = <-pending:
+			pending = nil
+		case <-timer.C:
 			err = errors.New("keepalive reply timeout")
 		case <-stop:
+			timer.Stop()
 			return
 		}
+		timer.Stop()
 		if err != nil {
 			failures++
 			if failures >= maxFailures {

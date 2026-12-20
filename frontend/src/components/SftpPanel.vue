@@ -427,7 +427,7 @@ async function uploadBatch(items: { path: string; name: string; isDir: boolean }
         label: items.length === 1 ? `上传 ${items[0].name}` : `上传 ${items.length} 项`,
         items: items.map((it) => ({
             name: it.isDir ? `${it.name}/` : it.name,
-            run: () => remoteBackend.value.upload(it.path, joinPath(remoteDir, it.name, '/')),
+            run: (tid) => remoteBackend.value.upload(it.path, joinPath(remoteDir, it.name, '/'), tid),
         })),
     })
     await remotePanel.value?.refresh()
@@ -523,7 +523,7 @@ async function downloadBatch(items: { path: string; name: string; isDir: boolean
         label: items.length === 1 ? `下载 ${items[0].name}` : `下载 ${items.length} 项`,
         items: items.map((it) => ({
             name: it.isDir ? `${it.name}/` : it.name,
-            run: () => remoteBackend.value.download(it.path, joinPath(dir, it.name, '/'), it.isDir),
+            run: (tid) => remoteBackend.value.download(it.path, joinPath(dir, it.name, '/'), it.isDir, tid),
         })),
         success: `下载完成，保存位置：${dir}`,
     })

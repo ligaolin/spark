@@ -3,6 +3,7 @@
 package batchexec
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -74,8 +75,8 @@ func (b *BatchService) Execute(connIDs []uint, command string, timeoutSec int) (
 	return results, nil
 }
 
-func runOne(cn model.SavedConnection, command string, timeout time.Duration) types.BatchExecResult {
-	res := types.BatchExecResult{ConnID: cn.ID, Name: cn.Name, Host: cn.Host}
+func runOne(cn model.SavedConnection, command string, timeout time.Duration) (res types.BatchExecResult) {
+	res = types.BatchExecResult{ConnID: cn.ID, Name: cn.Name, Host: cn.Host}
 	start := time.Now()
 	defer func() { res.Duration = time.Since(start).Milliseconds() }()
 
@@ -94,39 +95,75 @@ func runOne(cn model.SavedConnection, command string, timeout time.Duration) typ
 	}
 	defer sess.Close()
 
-	type outcome struct {
-		out []byte
-		err error
+	// 边读边截断：CombinedOutput 会把全部输出堆进内存，命令刷屏时会把应用撑爆
+	var buf cappedBuffer
+	sess.Stdout = &buf
+	sess.Stderr = &buf
+	if err := sess.Start(command); err != nil {
+		res.Error = fmt.Sprintf("启动命令失败: %v", err)
+		return res
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		out, err := sess.CombinedOutput(command)
-		done <- outcome{out, err}
-	}()
+	done := make(chan error, 1)
+	go func() { done <- sess.Wait() }()
 
 	select {
-	case oc := <-done:
-		res.Output = clipOutput(string(oc.out))
-		if oc.err != nil {
+	case werr := <-done:
+		res.Output = buf.String()
+		if werr != nil {
 			var ee *xssh.ExitError
-			if errors.As(oc.err, &ee) {
+			if errors.As(werr, &ee) {
 				res.ExitCode = ee.ExitStatus()
 			} else {
-				res.Error = oc.err.Error()
+				res.Error = werr.Error()
 			}
 		}
 	case <-time.After(timeout):
+		// 先发 SIGKILL 结束远端命令，再关闭通道，避免远端进程继续运行
+		_ = sess.Signal(xssh.SIGKILL)
 		_ = sess.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		res.Output = buf.String()
 		res.Error = fmt.Sprintf("执行超时（%s）", timeout)
 	}
 	return res
 }
 
-func clipOutput(s string) string {
-	if len(s) <= maxOutputSize {
-		return s
+// cappedBuffer 并发安全的限长输出缓冲，超出 maxOutputSize 的部分丢弃并标记截断。
+type cappedBuffer struct {
+	mu        sync.Mutex
+	b         bytes.Buffer
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 始终返回 len(p)，让读取协程继续把输出读空，避免远端因写阻塞卡住
+	remain := maxOutputSize - c.b.Len()
+	if remain <= 0 {
+		c.truncated = true
+		return len(p), nil
 	}
-	return s[:maxOutputSize] + "\n…（输出过长，已截断）"
+	if len(p) > remain {
+		c.b.Write(p[:remain])
+		c.truncated = true
+		return len(p), nil
+	}
+	_, _ = c.b.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.b.String()
+	if c.truncated {
+		out += "\n…（输出过长，已截断）"
+	}
+	return out
 }
 
 func dialErrorText(err error) string {

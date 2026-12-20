@@ -3,15 +3,19 @@
 package sshlib
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"spark/app/service/settings"
 	"spark/app/service/types"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -61,6 +65,48 @@ func KnownHostsPath() string {
 		dir = home
 	}
 	return filepath.Join(dir, "spark", "known_hosts")
+}
+
+// knownHostsMu 串行化 known_hosts 的读-改-写，避免多个标签/批量任务同时
+// 信任或移除主机密钥时互相覆盖。
+var knownHostsMu sync.Mutex
+
+// writeKnownHostsAtomic 通过同目录临时文件 + Rename 原子替换 known_hosts，
+// 避免写入中途崩溃/断电留下截断文件。
+func writeKnownHostsAtomic(data []byte) error {
+	p := KnownHostsPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".known_hosts-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ensureKnownHostsFile creates the known_hosts file if missing.
@@ -132,112 +178,250 @@ func AsHostKeyError(err error) error {
 	return nil
 }
 
+// applyLegacyAlgorithms 在用户开启「兼容旧版 SSH 算法」时，把已被现代默认列表
+// 移除的旧算法追加到客户端配置里（现代算法仍排在前面，优先协商）。
+// 默认关闭，不改变普通连接的安全策略。
+func applyLegacyAlgorithms(cfg *xssh.ClientConfig) {
+	if cfg == nil || settings.GetString(settings.KeySSHLegacyAlgorithms, "0") != "1" {
+		return
+	}
+	sup := xssh.SupportedAlgorithms()
+	ins := xssh.InsecureAlgorithms()
+	appendAll := func(dst []string, extra ...[]string) []string {
+		seen := make(map[string]bool, len(dst))
+		for _, v := range dst {
+			seen[v] = true
+		}
+		for _, list := range extra {
+			for _, v := range list {
+				if v != "" && !seen[v] {
+					seen[v] = true
+					dst = append(dst, v)
+				}
+			}
+		}
+		return dst
+	}
+	cfg.KeyExchanges = appendAll(cfg.KeyExchanges, sup.KeyExchanges, ins.KeyExchanges)
+	cfg.Ciphers = appendAll(cfg.Ciphers, sup.Ciphers, ins.Ciphers)
+	cfg.MACs = appendAll(cfg.MACs, sup.MACs, ins.MACs)
+	// 注意：不要覆盖 HostKeyAlgorithms。x/crypto 的默认顺序（ECDSA/ED25519 优先于 RSA）
+	// 与 known_hosts 中保存的常见密钥类型一致；强行按 SupportedAlgorithms 顺序排列会让
+	// RSA 排在前面，服务器多密钥时协商出 known_hosts 里没有的密钥类型，导致本可连接的
+	// 主机被误报 HOSTKEY_MISMATCH。默认列表本身已包含 ssh-rsa / ssh-dss 等旧主机密钥算法。
+}
+
 // buildAuthMethods assembles SSH auth methods from connection options.
-func buildAuthMethods(opts types.ConnectOptions) ([]xssh.AuthMethod, error) {
+// 返回的 closers 需在连接关闭时释放（如 SSH Agent 连接）。
+func buildAuthMethods(opts types.ConnectOptions) ([]xssh.AuthMethod, []io.Closer, error) {
 	if strings.TrimSpace(opts.Username) == "" {
-		return nil, errors.New("用户名不能为空")
+		return nil, nil, errors.New("用户名不能为空")
 	}
 
 	var auths []xssh.AuthMethod
+	var closers []io.Closer
 	switch {
 	case opts.UseKey:
 		if strings.TrimSpace(opts.PrivateKey) == "" {
-			return nil, errors.New("私钥内容不能为空")
+			return nil, closers, errors.New("私钥内容不能为空")
 		}
 		key, err := ParsePrivateKey(opts.PrivateKey, opts.Passphrase)
 		if err != nil {
-			return nil, err
+			return nil, closers, err
 		}
-		auths = append(auths, xssh.PublicKeys(key))
-		if opts.Password != "" {
-			auths = append(auths, xssh.Password(opts.Password))
+		if strings.TrimSpace(opts.Certificate) != "" {
+			cert, cerr := parseUserCertificate(opts.Certificate)
+			if cerr != nil {
+				return nil, closers, cerr
+			}
+			if !bytes.Equal(key.PublicKey().Marshal(), cert.Key.Marshal()) {
+				return nil, closers, errors.New("SSH 证书与私钥不匹配")
+			}
+			certSigner, serr := xssh.NewCertSigner(cert, key)
+			if serr != nil {
+				return nil, closers, fmt.Errorf("创建证书签名器失败：%w", serr)
+			}
+			auths = append(auths, xssh.PublicKeys(certSigner))
+		} else {
+			auths = append(auths, xssh.PublicKeys(key))
 		}
-	case opts.Password != "":
-		auths = append(auths, xssh.Password(opts.Password))
-	default:
-		return nil, errors.New("需要提供密码或私钥")
+	case opts.UseAgent:
+		method, closer, err := agentAuthMethod(opts.AgentSocket, opts.Certificate)
+		if err != nil {
+			return nil, closers, err
+		}
+		if closer != nil {
+			closers = append(closers, closer)
+		}
+		auths = append(auths, method)
 	}
-	return auths, nil
+	if opts.Password != "" {
+		auths = append(auths, xssh.Password(opts.Password))
+		// keyboard-interactive：部分服务器只开放该方式（如 PasswordAuthentication no），
+		// 对非回显的密码类提示用已填密码作答；回显提示（如验证码）留空。
+		pw := opts.Password
+		auths = append(auths, xssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			answers := make([]string, len(questions))
+			for i := range questions {
+				if i < len(echos) && echos[i] {
+					continue
+				}
+				answers[i] = pw
+			}
+			return answers, nil
+		}))
+	}
+	if len(auths) == 0 {
+		if strings.TrimSpace(opts.Certificate) != "" {
+			return nil, closers, errors.New("使用 SSH 证书时需要同时提供对应私钥或 SSH Agent")
+		}
+		return nil, closers, errors.New("需要提供密码、私钥或 SSH Agent")
+	}
+	return auths, closers, nil
+}
+
+// Client wraps the final SSH client together with every jump-host client it
+// was tunneled through. The embedded *xssh.Client exposes the usual SSH API;
+// Close releases the target connection and all intermediate hops so no
+// sockets leak when a jump chain is in use.
+type Client struct {
+	*xssh.Client
+	hops    []*xssh.Client
+	closers []io.Closer
+}
+
+// Close closes the target connection first, then the jump hosts from the
+// innermost hop outwards, then any auxiliary connections (e.g. SSH Agent).
+func (c *Client) Close() error {
+	if c == nil || c.Client == nil {
+		return nil
+	}
+	err := c.Client.Close()
+	for i := len(c.hops) - 1; i >= 0; i-- {
+		if c.hops[i] != nil {
+			_ = c.hops[i].Close()
+		}
+	}
+	for _, cl := range c.closers {
+		if cl != nil {
+			_ = cl.Close()
+		}
+	}
+	return err
 }
 
 // Dial opens an SSH client connection to opts.Host, hopping through
 // opts.Jump (outermost first) when a jump chain is configured. Every hop
 // performs its own host key verification; a failure is reported with the
 // hop's host in the message so the user knows which machine to trust.
-func Dial(opts types.ConnectOptions) (*xssh.Client, error) {
+func Dial(opts types.ConnectOptions) (*Client, error) {
 	return dialWith(opts, nil)
 }
 
 // dialWith is Dial with an optional host key callback override (used by
 // TestLogin to skip known_hosts verification on every hop).
-func dialWith(opts types.ConnectOptions, hk xssh.HostKeyCallback) (*xssh.Client, error) {
+func dialWith(opts types.ConnectOptions, hk xssh.HostKeyCallback) (*Client, error) {
+	var allClosers []io.Closer
 	build := func(o types.ConnectOptions) (*xssh.ClientConfig, error) {
-		if hk == nil {
-			return BuildClientConfig(o)
-		}
-		auths, err := buildAuthMethods(o)
+		cfg, cs, err := buildClientConfigWith(o, hk)
 		if err != nil {
 			return nil, err
 		}
-		return &xssh.ClientConfig{
-			User:            o.Username,
-			Auth:            auths,
-			HostKeyCallback: hk,
-			Timeout:         15 * time.Second,
-		}, nil
+		allClosers = append(allClosers, cs...)
+		return cfg, nil
 	}
 
 	targetAddr := net.JoinHostPort(opts.Host, strconv.Itoa(normalizePort(opts.Port)))
 
-	var client *xssh.Client
+	var cur *xssh.Client
+	var hops []*xssh.Client
+	closeAll := func() {
+		for i := len(hops) - 1; i >= 0; i-- {
+			if hops[i] != nil {
+				_ = hops[i].Close()
+			}
+		}
+		for _, c := range allClosers {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+		allClosers = nil
+	}
 	for _, hop := range opts.Jump {
 		hopAddr := net.JoinHostPort(hop.Host, strconv.Itoa(normalizePort(hop.Port)))
 		cfg, err := build(hop)
 		if err != nil {
-			closeClient(client)
+			closeAll()
 			return nil, fmt.Errorf("跳板机 %s 配置失败: %w", hop.Host, err)
 		}
-		if client == nil {
-			client, err = xssh.Dial("tcp", hopAddr, cfg)
-			if err != nil {
-				return nil, fmt.Errorf("连接跳板机 %s 失败: %w", hop.Host, err)
+		if cur == nil {
+			// 首个 TCP 连接按前置代理配置拨号；跳板机自身若配了代理优先用它的
+			proxyOpts := opts
+			if strings.TrimSpace(hop.ProxyType) != "" {
+				proxyOpts = hop
 			}
+			conn, derr := dialTargetTCP(proxyOpts, hopAddr)
+			if derr != nil {
+				closeAll()
+				return nil, fmt.Errorf("连接跳板机 %s 失败: %w", hop.Host, derr)
+			}
+			nc, chans, reqs, herr := xssh.NewClientConn(conn, hopAddr, cfg)
+			if herr != nil {
+				_ = conn.Close()
+				closeAll()
+				return nil, fmt.Errorf("跳板机 %s 认证失败: %w", hop.Host, herr)
+			}
+			cur = xssh.NewClient(nc, chans, reqs)
+			hops = append(hops, cur)
 			continue
 		}
-		conn, err := client.Dial("tcp", hopAddr)
+		conn, err := cur.Dial("tcp", hopAddr)
 		if err != nil {
-			closeClient(client)
+			closeAll()
 			return nil, fmt.Errorf("经跳板机转发连接 %s 失败: %w", hop.Host, err)
 		}
 		nc, chans, reqs, err := xssh.NewClientConn(conn, hopAddr, cfg)
 		if err != nil {
 			_ = conn.Close()
-			closeClient(client)
+			closeAll()
 			return nil, fmt.Errorf("跳板机 %s 认证失败: %w", hop.Host, err)
 		}
-		client = xssh.NewClient(nc, chans, reqs)
+		cur = xssh.NewClient(nc, chans, reqs)
+		hops = append(hops, cur)
 	}
 
 	cfg, err := build(opts)
 	if err != nil {
-		closeClient(client)
+		closeAll()
 		return nil, err
 	}
-	if client == nil {
-		return xssh.Dial("tcp", targetAddr, cfg)
+	if cur == nil {
+		conn, derr := dialTargetTCP(opts, targetAddr)
+		if derr != nil {
+			closeAll()
+			return nil, derr
+		}
+		nc, chans, reqs, herr := xssh.NewClientConn(conn, targetAddr, cfg)
+		if herr != nil {
+			_ = conn.Close()
+			closeAll()
+			return nil, herr
+		}
+		return &Client{Client: xssh.NewClient(nc, chans, reqs), closers: allClosers}, nil
 	}
-	conn, err := client.Dial("tcp", targetAddr)
+	conn, err := cur.Dial("tcp", targetAddr)
 	if err != nil {
-		closeClient(client)
+		closeAll()
 		return nil, fmt.Errorf("经跳板机连接 %s 失败: %w", targetAddr, err)
 	}
 	nc, chans, reqs, err := xssh.NewClientConn(conn, targetAddr, cfg)
 	if err != nil {
 		_ = conn.Close()
-		closeClient(client)
+		closeAll()
 		return nil, err
 	}
-	return xssh.NewClient(nc, chans, reqs), nil
+	return &Client{Client: xssh.NewClient(nc, chans, reqs), hops: hops, closers: allClosers}, nil
 }
 
 func normalizePort(port int) int {
@@ -247,39 +431,54 @@ func normalizePort(port int) int {
 	return port
 }
 
-func closeClient(c *xssh.Client) {
-	if c != nil {
-		_ = c.Close()
+// buildClientConfigWith 构建客户端配置；hk 为 nil 时按 known_hosts 校验主机密钥。
+func buildClientConfigWith(opts types.ConnectOptions, hk xssh.HostKeyCallback) (*xssh.ClientConfig, []io.Closer, error) {
+	auths, closers, err := buildAuthMethods(opts)
+	if err != nil {
+		return nil, closers, err
 	}
+	if hk == nil {
+		hk, err = hostKeyCallback()
+		if err != nil {
+			for _, c := range closers {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+			return nil, nil, err
+		}
+	}
+	cfg := &xssh.ClientConfig{
+		User:            opts.Username,
+		Auth:            auths,
+		HostKeyCallback: hk,
+		Timeout:         15 * time.Second,
+	}
+	applyLegacyAlgorithms(cfg)
+	return cfg, closers, nil
 }
 
 // BuildClientConfig creates an SSH client config from connection options.
+// 生产连接统一走 Dial（由 Client.Close 释放额外资源）；此函数主要供测试/探测使用。
 func BuildClientConfig(opts types.ConnectOptions) (*xssh.ClientConfig, error) {
-	auths, err := buildAuthMethods(opts)
+	cfg, _, err := buildClientConfigWith(opts, nil)
 	if err != nil {
 		return nil, err
 	}
-
-	cb, err := hostKeyCallback()
-	if err != nil {
-		return nil, err
-	}
-
-	return &xssh.ClientConfig{
-		User:            opts.Username,
-		Auth:            auths,
-		HostKeyCallback: cb,
-		Timeout:         15 * time.Second,
-	}, nil
+	return cfg, nil
 }
 
 // TestLogin attempts a full SSH authentication against the host using the
-// given credentials. It skips known_hosts verification (a login probe should
-// not be blocked by an untrusted key) and returns nil on successful auth.
+// given credentials. Host keys are verified against known_hosts exactly like
+// Dial (an unknown key returns the same structured HOSTKEY_* error so the
+// caller can show the fingerprint and ask the user to trust it first), so a
+// test can never leak the password to an unverified/impostor host.
 func TestLogin(opts types.ConnectOptions) error {
-	client, err := dialWith(opts, func(string, net.Addr, xssh.PublicKey) error {
-		return nil // 测试用：跳过主机密钥校验
-	})
+	hk, err := hostKeyCallback()
+	if err != nil {
+		return err
+	}
+	client, err := dialWith(opts, hk)
 	if err != nil {
 		return err
 	}
@@ -372,6 +571,8 @@ func CheckHostKey(host string, port int, key xssh.PublicKey) (status string, old
 // SaveHostKey writes the host key into known_hosts, replacing any existing
 // entry for the same host (and same or different key).
 func SaveHostKey(host string, port int, key xssh.PublicKey) error {
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
 	if err := ensureKnownHostsFile(); err != nil {
 		return err
 	}
@@ -415,11 +616,13 @@ func SaveHostKey(host string, port int, key xssh.PublicKey) error {
 	}
 	out = append(out, newLine)
 	result := strings.Join(out, "\n") + "\n"
-	return os.WriteFile(KnownHostsPath(), []byte(result), 0o600)
+	return writeKnownHostsAtomic([]byte(result))
 }
 
 // RemoveHostKey removes the known_hosts entry for the given host.
 func RemoveHostKey(host string, port int) error {
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
 	if err := ensureKnownHostsFile(); err != nil {
 		return err
 	}
@@ -456,7 +659,7 @@ func RemoveHostKey(host string, port int) error {
 			out = append(out, line)
 		}
 	}
-	return os.WriteFile(KnownHostsPath(), []byte(strings.Join(out, "\n")), 0o600)
+	return writeKnownHostsAtomic([]byte(strings.Join(out, "\n")))
 }
 
 // ListHostKeys parses known_hosts into structured entries for the management UI.
@@ -475,6 +678,11 @@ func ListHostKeys() ([]HostKeyEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseKnownHostKeys(data), nil
+}
+
+// parseKnownHostKeys 解析 known_hosts 内容为结构化条目；畸形行直接跳过，不会 panic。
+func parseKnownHostKeys(data []byte) []HostKeyEntry {
 	var out []HostKeyEntry
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -482,6 +690,9 @@ func ListHostKeys() ([]HostKeyEntry, error) {
 			continue
 		}
 		fields := strings.Fields(trimmed)
+		if len(fields) < 3 {
+			continue
+		}
 		if fields[0] == "@cert-authority" || fields[0] == "@revoked" {
 			continue
 		}
@@ -492,7 +703,8 @@ func ListHostKeys() ([]HostKeyEntry, error) {
 				break
 			}
 		}
-		if keyIdx < 0 || keyIdx+1 >= len(fields) {
+		// keyIdx 必须大于 0：其前一个字段才是主机名模式，否则为畸形行。
+		if keyIdx < 1 || keyIdx+1 >= len(fields) {
 			continue
 		}
 		key, _, _, _, err := xssh.ParseAuthorizedKey([]byte(fields[keyIdx] + " " + fields[keyIdx+1]))
@@ -509,7 +721,7 @@ func ListHostKeys() ([]HostKeyEntry, error) {
 			})
 		}
 	}
-	return out, nil
+	return out
 }
 
 func isKeyType(f string) bool {

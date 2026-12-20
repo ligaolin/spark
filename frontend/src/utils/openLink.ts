@@ -8,7 +8,7 @@
 // 具体方式跟随 设置 → 通用 → 编辑器链接打开方式：
 //   popup   默认：编辑器沿用 Monaco 自带的弹出窗口；<a> 没有内建行为，按「弹出窗口」处理
 //   browser 系统默认浏览器（application.Browser.OpenURL）
-//   window  应用内独立窗口（SiteService.OpenInApp：顶层 WebView、证书统一忽略、同名去重）
+//   window  应用内独立窗口（SiteService.OpenInApp：顶层 WebView、经本地代理跳过证书校验、同名去重）
 import { useSettingsStore } from '../stores/settings'
 import { SiteService } from './wails'
 

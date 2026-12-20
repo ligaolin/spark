@@ -121,6 +121,31 @@ func Load() (DatabaseConfig, bool) {
 	return loadFrom(configPath())
 }
 
+// LoadChecked 与 Load 相同，但配置文件存在却读取 / 解析 / 解密失败时返回
+// 具体错误，供启动流程提示用户，而不是静默回退到本地 SQLite 让人以为配置丢了。
+func LoadChecked() (DatabaseConfig, bool, error) {
+	path := configPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DatabaseConfig{}, false, nil
+		}
+		return DatabaseConfig{}, false, fmt.Errorf("读取数据库配置失败: %w", err)
+	}
+	var cfg DatabaseConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return DatabaseConfig{}, false, fmt.Errorf("解析数据库配置失败: %w", err)
+	}
+	var derr error
+	if cfg.Password, derr = secure.Decrypt(cfg.Password); derr != nil {
+		return DatabaseConfig{}, false, fmt.Errorf("解密数据库密码失败（配置可能来自其他系统账户或设备）: %w", derr)
+	}
+	if cfg.SyncKey, derr = secure.Decrypt(cfg.SyncKey); derr != nil {
+		return DatabaseConfig{}, false, fmt.Errorf("解密同步密钥失败（配置可能来自其他系统账户或设备）: %w", derr)
+	}
+	return cfg, true, nil
+}
+
 func loadFrom(path string) (DatabaseConfig, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -130,6 +155,13 @@ func loadFrom(path string) (DatabaseConfig, bool) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return DatabaseConfig{}, false
 	}
+	var derr error
+	if cfg.Password, derr = secure.Decrypt(cfg.Password); derr != nil {
+		return DatabaseConfig{}, false
+	}
+	if cfg.SyncKey, derr = secure.Decrypt(cfg.SyncKey); derr != nil {
+		return DatabaseConfig{}, false
+	}
 	return cfg, true
 }
 
@@ -137,9 +169,18 @@ func (c DatabaseConfig) Save() error {
 	return saveTo(configPath(), c)
 }
 
+// saveTo 把配置写入本机文件；数据库密码和同步密钥先用 secure.Encrypt 加密
+// （DPAPI/本机钥匙串绑定），不再明文落盘。旧版明文文件仍可直接读取。
 func saveTo(path string, cfg DatabaseConfig) error {
 	if cfg.Dialect == "" {
 		cfg.Dialect = "sqlite"
+	}
+	var err error
+	if cfg.Password, err = secure.Encrypt(cfg.Password); err != nil {
+		return fmt.Errorf("加密数据库密码失败: %w", err)
+	}
+	if cfg.SyncKey, err = secure.Encrypt(cfg.SyncKey); err != nil {
+		return fmt.Errorf("加密同步密钥失败: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

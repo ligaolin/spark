@@ -25,10 +25,61 @@ export const useSettingsStore = defineStore('settings', {
       const v = parseInt(state.values['network.refresh'] ?? '', 10)
       return Number.isFinite(v) && v > 0 ? v : 5
     },
+    // 断线自动重连（默认开启）
+    terminalAutoReconnect(state): boolean {
+      return state.values['terminal.autoReconnect'] !== '0'
+    },
+    // 会话日志自动落盘（默认关闭，需在设置中显式开启）
+    terminalLogEnabled(state): boolean {
+      return state.values['terminal.logEnabled'] === '1'
+    },
+    // 终端多行粘贴前弹确认（默认开启，可在设置中关闭）
+    terminalPasteConfirm(state): boolean {
+      return state.values['terminal.pasteConfirm'] !== '0'
+    },
     // 终端字号
     terminalFontSize(state): number {
       const v = parseInt(state.values['terminal.fontSize'] ?? '', 10)
       return Number.isFinite(v) && v >= 8 && v <= 32 ? v : 13
+    },
+    // 终端回滚缓冲行数
+    terminalScrollback(state): number {
+      const v = parseInt(state.values['terminal.scrollback'] ?? '', 10)
+      return Number.isFinite(v) && v >= 100 && v <= 200000 ? v : 8000
+    },
+    // 终端字体（留空 = 默认等宽字体栈）
+    terminalFontFamily(state): string {
+      return (state.values['terminal.fontFamily'] ?? '').trim()
+    },
+    // 终端行高（1.0 - 2.0）
+    terminalLineHeight(state): number {
+      const v = parseFloat(state.values['terminal.lineHeight'] ?? '')
+      return Number.isFinite(v) && v >= 1 && v <= 2 ? v : 1
+    },
+    // 终端光标样式：block / underline / bar
+    terminalCursorStyle(state): 'block' | 'underline' | 'bar' {
+      const v = state.values['terminal.cursorStyle']
+      return v === 'underline' || v === 'bar' ? v : 'block'
+    },
+    // 终端配色主题（auto = 跟随应用明暗主题）
+    terminalColorTheme(state): string {
+      return state.values['terminal.colorTheme'] || 'auto'
+    },
+    // 启动时自动恢复上次的 SSH 终端布局（默认开启）
+    terminalRestoreLayout(state): boolean {
+      return state.values['terminal.restoreLayout'] !== '0'
+    },
+    // 传输完成后发送系统通知（默认开启，可在设置中关闭）
+    transferSystemNotify(state): boolean {
+      return state.values['transfer.systemNotify'] !== '0'
+    },
+    // 传输完成后比对本地与远端文件的 SHA-256（默认关闭，避免大文件多读一遍远端）
+    transferVerifySHA256(state): boolean {
+      return state.values['transfer.verifySha256'] === '1'
+    },
+    // 资源管理器右键菜单（默认开启）
+    shellMenuEnabled(state): boolean {
+      return state.values['shellMenu.enabled'] !== '0'
     },
     // 点窗口关闭按钮的行为：minimize=缩小到托盘，exit=直接退出
     windowCloseAction(state): 'minimize' | 'exit' {

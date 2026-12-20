@@ -24,13 +24,18 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Terminal } from 'xterm'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import 'xterm/css/xterm.css'
-import { Events, Clipboard } from '@wailsio/runtime'
+import { WebLinksAddon } from '@xterm/addon-web-links'
+import { Unicode11Addon } from '@xterm/addon-unicode11'
+import '@xterm/xterm/css/xterm.css'
+import { DEFAULT_TERMINAL_FONT_FAMILY, resolveTerminalTheme } from '../utils/terminalAppearance'
+import { linkOpenMode, openInAppWindow, openInSystemBrowser } from '../utils/openLink'
+import { Clipboard } from '@wailsio/runtime'
 import { ElMessage } from 'element-plus'
-import { EVENTS, LocalTerminalService, LocalService } from '../utils/wails'
+import { LocalTerminalService, LocalService } from '../utils/wails'
+import { localTerminalHub } from '../utils/terminalBus'
 import { useLocalTerminalStore, type LocalTerminalTab } from '../stores/localTerminal'
 import { useSettingsStore } from '../stores/settings'
 import ContextMenu from './ContextMenu.vue'
@@ -52,6 +57,7 @@ const props = defineProps<{ tab: LocalTerminalTab }>()
 const store = useLocalTerminalStore()
 const settings = useSettingsStore()
 const termRef = ref<HTMLElement>()
+const isActiveTab = computed(() => store.activeKey === props.tab.key)
 
 const ctxVisible = ref(false)
 const ctxX = ref(0)
@@ -202,22 +208,70 @@ let term: Terminal | null = null
 let fitAddon: FitAddon | null = null
 let observer: ResizeObserver | null = null
 let resizeTimer: ReturnType<typeof setTimeout> | null = null
-let unOutput: (() => void) | null = null
-let unExit: (() => void) | null = null
+let unbindSession: (() => void) | null = null
+let offOrphan: (() => void) | null = null
 let createSeq = 0
+// Create 返回前（会话 id 尚未知）后端已产生的输出/退出事件：按 sessionId 暂存，
+// 拿到 id 后立即回放，避免本地 shell 首屏提示符丢失或退出卡在 starting。
+let creating = false
+let earlyOutput = new Map<string, string[]>()
+let earlyExit = new Map<string, { code: number; error?: string }>()
+
+function clearEarly() {
+  earlyOutput = new Map()
+  earlyExit = new Map()
+}
+
+// 按 sessionId 订阅集中分发中心（只绑定一次全局事件，不再每个标签过滤全部输出）
+function bindSession(id: string) {
+  unbindSession?.()
+  const offData = localTerminalHub.onData(id, (data) => {
+    if (props.tab.sessionId === id) term?.write(data)
+  })
+  const offExit = localTerminalHub.onExit(id, (code, error) => {
+    if (props.tab.sessionId !== id) return
+    store.markClosed(props.tab.key, code, error)
+  })
+  unbindSession = () => {
+    offData()
+    offExit()
+    unbindSession = null
+  }
+}
 
 async function create() {
   if (!term || !fitAddon) return
   const seq = ++createSeq
+  creating = true
+  clearEarly()
   store.markStarting(props.tab.key)
   term.clear()
-  fitAddon.fit()
+  if (termRef.value && termRef.value.clientWidth > 0 && termRef.value.clientHeight > 0) {
+    fitAddon.fit()
+  }
   try {
     const id = await LocalTerminalService.Create(props.tab.shell, props.tab.cwd || '', term.rows, term.cols)
-    if (seq !== createSeq) return // 已重连/关闭
+    if (seq !== createSeq) {
+      // 已被取消/重建：清掉后端刚建的会话避免泄漏
+      LocalTerminalService.Disconnect(id).catch(() => undefined)
+      return
+    }
+    creating = false
     store.markRunning(props.tab.key, id)
+    const pendingOut = earlyOutput.get(id)
+    const pendingExit = earlyExit.get(id)
+    clearEarly()
+    bindSession(id)
+    if (pendingOut && term) {
+      for (const data of pendingOut) term.write(data)
+    }
+    if (pendingExit) {
+      store.markClosed(props.tab.key, pendingExit.code, pendingExit.error)
+    }
   } catch (e: any) {
     if (seq !== createSeq) return
+    creating = false
+    clearEarly()
     store.markError(props.tab.key, e?.message || String(e))
   }
 }
@@ -226,52 +280,36 @@ function closeTab() {
   store.removeTab(props.tab.key)
 }
 
-function xtermTheme(): Record<string, string> {
-  return settings.theme === 'dark'
-    ? {
-        background: '#0f1115',
-        foreground: '#d6d9e0',
-        cursor: '#4f8cff',
-        selectionBackground: '#2b3a55',
-        selectionForeground: '#d6d9e0',
-      }
-    : {
-        background: '#f8fafc',
-        foreground: '#181d28',
-        cursor: '#3b82f6',
-        selectionBackground: '#cfe0ff',
-        // ANSI 0-7: 普通色（亮背景下加深，确保可读）
-        black: '#2d333b',
-        red: '#c93c3c',
-        green: '#2f8050',
-        yellow: '#806020',
-        blue: '#3b6fd4',
-        magenta: '#8b3fa0',
-        cyan: '#2f8090',
-        white: '#5b6678',
-        brightBlack: '#6b7585',
-        brightRed: '#e05555',
-        brightGreen: '#3da060',
-        brightYellow: '#9e8020',
-        brightBlue: '#5588e8',
-        brightMagenta: '#a855c0',
-        brightCyan: '#3fa8b8',
-        brightWhite: '#8b95a5',
-      }
+function xtermTheme() {
+  return resolveTerminalTheme(settings.theme, settings.terminalColorTheme)
 }
 
 onMounted(async () => {
   term = new Terminal({
     cursorBlink: true,
     fontSize: settings.terminalFontSize,
-    fontFamily: 'Cascadia Code, JetBrains Mono, Consolas, monospace',
+    fontFamily: settings.terminalFontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
+    lineHeight: settings.terminalLineHeight,
+    cursorStyle: settings.terminalCursorStyle,
     theme: xtermTheme(),
-    scrollback: 8000,
+    scrollback: settings.terminalScrollback,
   })
   fitAddon = new FitAddon()
   term.loadAddon(fitAddon)
+  term.loadAddon(new WebLinksAddon((_event, uri) => {
+    if (linkOpenMode() === 'window') openInAppWindow(uri)
+    else openInSystemBrowser(uri)
+  }))
+  try {
+    const unicode11 = new Unicode11Addon()
+    term.loadAddon(unicode11)
+    term.unicode.activeVersion = '11'
+  } catch {
+    // 不支持时回退默认 Unicode 版本
+  }
   term.open(termRef.value!)
-  fitAddon.fit()
+  // 使用默认渲染器，避免 WebGL 在部分 WebView2 / 显卡环境下黑屏或销毁时卡死
+  if (termRef.value!.clientWidth > 0 && termRef.value!.clientHeight > 0) fitAddon.fit()
 
   term.onData((data) => {
     const id = props.tab.sessionId
@@ -280,22 +318,26 @@ onMounted(async () => {
     }
   })
 
-  unOutput = Events.On(EVENTS.localTerminalOutput, (evt: any) => {
-    const out = evt.data
-    if (out && out.sessionId === props.tab.sessionId && term) {
-      term.write(out.data)
-    }
-  })
-
-  unExit = Events.On(EVENTS.localTerminalExit, (evt: any) => {
-    const ex = evt.data
-    if (ex && ex.sessionId === props.tab.sessionId) {
-      store.markClosed(props.tab.key, ex.code, ex.error)
-    }
-  })
+  // 创建中拿到 id 之前的事件按 sessionId 暂存，拿到 id 后回放（本地终端
+  // 的 id 由后端生成，无法像 SSH 终端那样预分配）；正常会话直接按 id 订阅。
+  offOrphan = localTerminalHub.onOrphan(
+    (sid, data) => {
+      if (!creating || !sid) return
+      const list = earlyOutput.get(sid) || []
+      list.push(data)
+      earlyOutput.set(sid, list)
+    },
+    (sid, code, error) => {
+      if (!creating || !sid) return
+      earlyExit.set(sid, { code, error })
+    },
+  )
 
   observer = new ResizeObserver(() => {
     if (!term || !fitAddon) return
+    // 隐藏标签（v-show）容器尺寸为 0，跳过后等可见时再 fit/resize
+    const el = termRef.value
+    if (!el || el.clientWidth === 0 || el.clientHeight === 0) return
     const oldRows = term.rows
     const oldCols = term.cols
     try {
@@ -319,13 +361,37 @@ onMounted(async () => {
 
   if (props.tab.status === 'starting') {
     await create()
+  } else if (props.tab.sessionId) {
+    bindSession(props.tab.sessionId)
   }
+})
+
+// 多标签常驻挂载后，切到本标签时补一次 fit 并把焦点还给终端
+watch(isActiveTab, (active) => {
+  if (!active || !term || !fitAddon) return
+  nextTick(() => {
+    if (!term || !fitAddon) return
+    const el = termRef.value
+    if (!el || el.clientWidth === 0 || el.clientHeight === 0) return
+    try {
+      fitAddon.fit()
+    } catch {
+      return
+    }
+    term.focus()
+    const id = props.tab.sessionId
+    if (id) {
+      LocalTerminalService.Resize(id, term.rows, term.cols).catch(() => undefined)
+    }
+  })
 })
 
 // KeepAlive 缓存恢复时重新 fit
 onActivated(() => {
   if (!term || !fitAddon || !termRef.value) return
   nextTick(() => {
+    const el = termRef.value
+    if (!el || el.clientWidth === 0 || el.clientHeight === 0) return
     fitAddon!.fit()
     const id = props.tab.sessionId
     if (id) {
@@ -345,7 +411,7 @@ watch(
 )
 
 watch(
-  () => settings.theme,
+  () => [settings.theme, settings.terminalColorTheme],
   () => {
     if (term) {
       term.options.theme = xtermTheme()
@@ -354,16 +420,43 @@ watch(
   },
 )
 
+const applyAppearanceOptions = () => {
+  if (!term) return
+  term.options.fontFamily = settings.terminalFontFamily || DEFAULT_TERMINAL_FONT_FAMILY
+  term.options.lineHeight = settings.terminalLineHeight
+  term.options.cursorStyle = settings.terminalCursorStyle
+  try {
+    fitAddon?.fit()
+  } catch {
+    // 容器不可见/尺寸为 0 时忽略
+  }
+}
+watch(() => settings.terminalFontFamily, applyAppearanceOptions)
+watch(() => settings.terminalLineHeight, applyAppearanceOptions)
+watch(() => settings.terminalCursorStyle, applyAppearanceOptions)
+watch(
+  () => settings.terminalScrollback,
+  (n) => {
+    if (term) term.options.scrollback = n
+  },
+)
+
 onBeforeUnmount(() => {
   createSeq++
+  creating = false
+  clearEarly()
   observer?.disconnect()
   if (resizeTimer !== null) {
     clearTimeout(resizeTimer)
     resizeTimer = null
   }
-  unOutput?.()
-  unExit?.()
-  term?.dispose()
+  unbindSession?.()
+  offOrphan?.()
+  try {
+    term?.dispose()
+  } catch {
+    // 忽略销毁异常，保证关闭标签流程不中断
+  }
   term = null
 })
 </script>

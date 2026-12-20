@@ -258,17 +258,7 @@ func reachableConn(cn model.SavedConnection, deep bool) bool {
 	if cn.Type == "ftp" {
 		return ftpLoginReachable(cn.Host, cn.Port, cn.Username, cn.Password, cn.TLS)
 	}
-	opts := types.ConnectOptions{
-		Host:       cn.Host,
-		Port:       cn.Port,
-		Username:   cn.Username,
-		Password:   cn.Password,
-		UseKey:     cn.UseKey,
-		PrivateKey: cn.PrivateKey,
-		Passphrase: cn.Passphrase,
-		JumpID:     cn.JumpID,
-		KeyID:      cn.KeyID,
-	}
+	opts := sshconn.OptionsFromSaved(cn)
 	return sshlib.TestLogin(sshconn.Resolve(opts)) == nil
 }
 

@@ -3,6 +3,7 @@ package databases
 import (
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -213,6 +214,24 @@ func TestConfigPersistence(t *testing.T) {
 		got.Username != cfg.Username || got.Password != cfg.Password ||
 		got.Database != cfg.Database || got.SyncKey != cfg.SyncKey {
 		t.Fatalf("persistence mismatch: %+v", got)
+	}
+	// 密码 / 同步密钥不应明文落盘
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"pw"`) || strings.Contains(string(raw), `"sync-1"`) {
+		t.Fatalf("credentials stored in plaintext: %s", raw)
+	}
+	// 旧版明文配置仍可读取（向后兼容）
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	legacy := `{"dialect":"mysql","host":"h","port":3306,"username":"u","password":"old-pw","database":"d","syncKey":"old-sync"}`
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old, ok := loadFrom(legacyPath)
+	if !ok || old.Password != "old-pw" || old.SyncKey != "old-sync" {
+		t.Fatalf("legacy plaintext config not readable: %+v ok=%v", old, ok)
 	}
 	// 默认 sqlite：未配置时返回 sqlite
 	empty, ok := loadFrom(filepath.Join(t.TempDir(), "missing.json"))

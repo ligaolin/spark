@@ -74,48 +74,53 @@
             <SearchPanel ref="searchRef" :backend="backend" @pick="onSearchPick" />
         </div>
         <div v-show="!showSearch" ref="tableWrapRef" class="table-wrap file-table" @mousedown="onTableMouseDown">
-            <el-table :data="entries" height="100%" size="small" :highlight-current-row="!multiSelect"
-                :row-class-name="rowClassName" @current-change="onSelect" @row-click="onRowClick"
-                @row-dblclick="onDblClick" @row-contextmenu="onRowContext" empty-text="空目录">
-                <el-table-column label="名称">
-                    <template #default="{ row }">
-                        <span class="entry-name" :class="{ renaming: renamingPath === row.path }"
-                            :draggable="renamingPath !== row.path" :title="dragHint"
-                            @dragstart="onDragStart($event, row)" @dragover="onRowDragOver($event, row)"
-                            @dragleave="onRowDragLeave($event, row)" @drop="onRowDrop($event, row)">
-                            <el-icon v-if="row.isDir" color="#e6c06c">
-                                <Folder />
-                            </el-icon>
-                            <el-icon v-else-if="row.symlink" color="var(--active-text)">
-                                <Link />
-                            </el-icon>
-                            <el-icon v-else color="var(--text-secondary)">
-                                <Document />
-                            </el-icon>
-                            <el-input v-if="renamingPath === row.path" :ref="setRenameInputRef" v-model="renameDraft"
-                                size="small" class="rename-input" @click.stop @mousedown.stop @dblclick.stop
-                                @keyup.enter="onRenameEnter" @keyup.esc="cancelRename" @blur="commitRename" />
-                            <span v-else class="name-text" :title="row.name">{{ row.name }}</span>
-                            <el-tag v-if="row.symlink" size="small" type="info" class="link-tag">链接</el-tag>
-                        </span>
-                    </template>
-                </el-table-column>
-                <el-table-column label="大小" width="80" align="right">
-                    <template #default="{ row }">
-                        <span class="mono dim">{{ row.isDir ? (dirSizes[row.path] !== undefined ? formatSize(dirSizes[row.path]) : '-') : formatSize(row.size) }}</span>
-                    </template>
-                </el-table-column>
-                <el-table-column label="修改时间" width="110">
-                    <template #default="{ row }">
-                        <span class="dim">{{ formatTime(row.modTime) }}</span>
-                    </template>
-                </el-table-column>
-                <el-table-column v-if="showMode" label="权限" width="90">
-                    <template #default="{ row }">
-                        <span class="mono dim">{{ row.mode }}</span>
-                    </template>
-                </el-table-column>
-            </el-table>
+            <!-- 虚拟滚动文件列表：只渲染可视区域内的行，大目录（数万项）也不卡顿 -->
+            <div class="vtable">
+                <div class="vheader">
+                    <div class="vcell vcol-name">名称</div>
+                    <div class="vcell vcol-size">大小</div>
+                    <div class="vcell vcol-time">修改时间</div>
+                    <div v-if="showMode" class="vcell vcol-mode">权限</div>
+                </div>
+                <div ref="vlistRef" class="vlist" @scroll.passive="onVScroll">
+                    <div class="vlist-phantom" :style="{ height: totalHeight + 'px' }"></div>
+                    <div class="vlist-viewport" :style="{ transform: `translateY(${offsetY}px)` }">
+                        <div v-for="row in visibleEntries" :key="row.path" class="vrow" :data-path="row.path"
+                            :class="rowClassName({ row })"
+                            @click="onRowClick(row, $event)" @dblclick="onDblClick(row)"
+                            @contextmenu="onRowContext(row, null, $event)">
+                            <div class="vcell vcol-name">
+                                <span class="entry-name" :class="{ renaming: renamingPath === row.path }"
+                                    :draggable="renamingPath !== row.path" :title="dragHint"
+                                    @dragstart="onDragStart($event, row)" @dragover="onRowDragOver($event, row)"
+                                    @dragleave="onRowDragLeave($event, row)" @drop="onRowDrop($event, row)">
+                                    <el-icon v-if="row.isDir" color="#e6c06c">
+                                        <Folder />
+                                    </el-icon>
+                                    <el-icon v-else-if="row.symlink" color="var(--active-text)">
+                                        <Link />
+                                    </el-icon>
+                                    <el-icon v-else color="var(--text-secondary)">
+                                        <Document />
+                                    </el-icon>
+                                    <el-input v-if="renamingPath === row.path" :ref="setRenameInputRef"
+                                        v-model="renameDraft" size="small" class="rename-input"
+                                        @click.stop @mousedown.stop @dblclick.stop @keyup.enter="onRenameEnter"
+                                        @keyup.esc="cancelRename" @blur="commitRename" />
+                                    <span v-else class="name-text" :title="row.name">{{ row.name }}</span>
+                                    <el-tag v-if="row.symlink" size="small" type="info" class="link-tag">链接</el-tag>
+                                </span>
+                            </div>
+                            <div class="vcell vcol-size mono dim">
+                                {{ row.isDir ? (dirSizes[row.path] !== undefined ? formatSize(dirSizes[row.path]) : '-') : formatSize(row.size) }}
+                            </div>
+                            <div class="vcell vcol-time dim">{{ formatTime(row.modTime) }}</div>
+                            <div v-if="showMode" class="vcell vcol-mode mono dim">{{ row.mode }}</div>
+                        </div>
+                    </div>
+                    <div v-if="entries.length === 0" class="vempty">空目录</div>
+                </div>
+            </div>
             <!-- 框选矩形覆盖层 -->
             <div v-if="boxSelecting" class="box-select-overlay" :style="boxStyle"></div>
         </div>
@@ -151,6 +156,10 @@
         <ServerRelayDialog v-if="props.backend.relayTo" v-model="relayVisible" :src-path="relayEntry.path"
             :src-name="relayEntry.name" :is-dir="relayEntry.isDir" :backend="props.backend"
             :session-id="props.sessionId" :exclude-conn-id="props.favKey" @done="refresh" />
+
+        <!-- 批量重命名 -->
+        <BatchRenameDialog v-model="batchRenameVisible" :names="batchRenameNames"
+            :existing-names="entries.map((e) => e.name)" @apply="applyBatchRename" />
     </div>
 </template>
 
@@ -193,6 +202,7 @@ import PermissionDialog from './PermissionDialog.vue'
 import FilePreviewDialog from './FilePreviewDialog.vue'
 import MirrorSyncDialog from './MirrorSyncDialog.vue'
 import ServerRelayDialog from './ServerRelayDialog.vue'
+import BatchRenameDialog from './BatchRenameDialog.vue'
 import { FavoriteService, makeFavorite } from '../utils/wails'
 import type { Favorite, OSUser } from '../utils/wails'
 import { Clipboard } from '@wailsio/runtime'
@@ -307,6 +317,25 @@ async function deleteFavorite(f: Favorite) {
 const currentPath = ref('')
 const pathInput = ref('')
 const entries = ref<FileEntry[]>([])
+// 虚拟滚动：固定行高，只渲染可视区域附近的行（大目录不再一次性创建大量 DOM）
+const ROW_HEIGHT = 28
+const OVERSCAN = 8
+const vlistRef = ref<HTMLElement>()
+const scrollTop = ref(0)
+const viewportHeight = ref(400)
+let vlistObserver: ResizeObserver | null = null
+const totalHeight = computed(() => entries.value.length * ROW_HEIGHT)
+const visibleStart = computed(() => Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - OVERSCAN))
+const visibleEntries = computed(() => {
+    if (entries.value.length === 0) return []
+    const count = Math.ceil(viewportHeight.value / ROW_HEIGHT) + OVERSCAN * 2
+    return entries.value.slice(visibleStart.value, visibleStart.value + count)
+})
+const offsetY = computed(() => visibleStart.value * ROW_HEIGHT)
+
+function onVScroll(e: Event) {
+    scrollTop.value = (e.target as HTMLElement).scrollTop
+}
 // 手动「计算大小」得到的目录总大小（path -> bytes），仅当前目录列表内有效
 const dirSizes = ref<Record<string, number>>({})
 const loading = ref(false)
@@ -705,9 +734,14 @@ function onTableMouseDown(e: MouseEvent) {
     if (!props.multiSelect) return
     if (e.button !== 0) return
     const target = e.target as HTMLElement
-    if (target.closest('tr.el-table__row')) return
-    if (target.closest('.el-table__header-wrapper')) return
+    if (target.closest('.vrow')) return
+    if (target.closest('.vheader')) return
     if (target.closest('.el-scrollbar__bar')) return
+    // 点在列表原生滚动条上时不启动框选
+    if (vlistRef.value) {
+        const lr = vlistRef.value.getBoundingClientRect()
+        if (e.clientX >= lr.left + vlistRef.value.clientWidth) return
+    }
     const wrap = tableWrapRef.value
     if (!wrap) return
 
@@ -739,11 +773,12 @@ function onBoxMove(e: MouseEvent) {
 function updateBoxPreview() {
     const wrap = tableWrapRef.value
     if (!wrap) return
-    const rows = Array.from(wrap.querySelectorAll<HTMLElement>('tr.el-table__row'))
+    const rows = Array.from(wrap.querySelectorAll<HTMLElement>('.vrow'))
     const wrapRect = wrap.getBoundingClientRect()
     const sel = selectionRect()
     const preview: FileEntry[] = []
-    rows.forEach((rowEl, i) => {
+    const byPath = new Map(entries.value.map((e) => [e.path, e]))
+    rows.forEach((rowEl) => {
         const r = rowEl.getBoundingClientRect()
         const rowBox = {
             left: r.left - wrapRect.left,
@@ -753,7 +788,8 @@ function updateBoxPreview() {
         }
         const hit = intersects(rowBox, sel)
         rowEl.classList.toggle('is-box-preview', hit)
-        if (hit && entries.value[i]) preview.push(entries.value[i])
+        const entry = byPath.get(rowEl.dataset.path || '')
+        if (hit && entry) preview.push(entry)
     })
     boxPreview = preview
 }
@@ -775,7 +811,7 @@ function onBoxUp() {
 function commitBoxSelection() {
     const wrap = tableWrapRef.value
     if (wrap) {
-        wrap.querySelectorAll<HTMLElement>('tr.el-table__row.is-box-preview').forEach((el) => {
+        wrap.querySelectorAll<HTMLElement>('.vrow.is-box-preview').forEach((el) => {
             el.classList.remove('is-box-preview')
         })
     }
@@ -813,7 +849,7 @@ function clearBoxSelect() {
     }
     const wrap = tableWrapRef.value
     if (wrap) {
-        wrap.querySelectorAll<HTMLElement>('tr.el-table__row.is-box-preview').forEach((el) => {
+        wrap.querySelectorAll<HTMLElement>('.vrow.is-box-preview').forEach((el) => {
             el.classList.remove('is-box-preview')
         })
     }
@@ -969,7 +1005,7 @@ function archiveExt(name: string): string {
     return ARCHIVE_EXTS.find((e) => lower.endsWith(e)) ?? ''
 }
 
-function trackStart(op: TransferOp, label: string): string {
+function trackStart(op: TransferOp, label: string, fileTotal = 1): string {
     if (!props.transferKind || !props.transferScope || !props.sessionId) return ''
     return transfers.start({
         kind: props.transferKind,
@@ -977,7 +1013,7 @@ function trackStart(op: TransferOp, label: string): string {
         sessionId: props.sessionId,
         op,
         label,
-        fileTotal: 1,
+        fileTotal,
     })
 }
 
@@ -994,22 +1030,7 @@ function trackFail(key: string, msg: string) {
 }
 
 async function compressEntry(entry: FileEntry) {
-    if (!props.backend.archive || !currentPath.value) return
-    const targetName = uniqueName(entries.value.map((e) => e.name), `${entry.name}.tar.gz`)
-    const target = joinPathSafe(currentPath.value, targetName, props.backend.sep)
-    const taskKey = trackStart('compress', `压缩 ${entry.name}`)
-    try {
-        await props.backend.archive(entry.path, target)
-        trackDone(taskKey)
-        notify('success', `已压缩：${targetName}`)
-        await refresh()
-        const created = entries.value.find((e) => e.name === targetName)
-        if (created) selected.value = created
-    } catch (e: any) {
-        const msg = `压缩失败：${e?.message || e}`
-        trackFail(taskKey, msg)
-        notify('error', msg)
-    }
+    await compressEntries([entry])
 }
 
 async function extractEntry(entry: FileEntry) {
@@ -1032,6 +1053,146 @@ async function extractEntry(entry: FileEntry) {
         trackFail(taskKey, msg)
         notify('error', msg)
     }
+}
+
+// ---------- 批量重命名 / 批量压缩 / 批量解压 ----------
+
+const batchRenameVisible = ref(false)
+const batchRenameNames = ref<string[]>([])
+let batchRenameEntries: FileEntry[] = []
+
+function openBatchRename() {
+    const rows = selectedRows.value.slice()
+    if (rows.length < 2) {
+        ElMessage.warning('请先多选至少 2 个条目')
+        return
+    }
+    batchRenameEntries = rows
+    batchRenameNames.value = rows.map((r) => r.name)
+    batchRenameVisible.value = true
+}
+
+async function applyBatchRename(newNames: string[]) {
+    const rows = batchRenameEntries
+    batchRenameEntries = []
+    if (!rows.length) return
+    const sep = props.backend.sep
+    const parentOf = (p: string) => parentDir(p, sep)
+    const planned = rows
+        .map((row, i) => ({ row, name: (newNames[i] ?? '').trim() || row.name }))
+        .filter((p) => p.name !== p.row.name)
+        .map((p) => ({ ...p, currentPath: p.row.path }))
+    if (!planned.length) return
+    let ok = 0
+    const failed: string[] = []
+    // 存在名称互换/链式占用时，先把会被其他条目占用的旧名改到临时名，避免覆盖或冲突
+    const targets = new Set(planned.map((p) => p.name))
+    const tempSet = new Set(entries.value.map((e) => e.name))
+    for (const p of planned) {
+        if (!targets.has(p.row.name)) continue
+        const tmpName = uniqueName(tempSet, `.spark-renaming-${p.row.name}`)
+        tempSet.add(tmpName)
+        const tmpPath = joinPathSafe(parentOf(p.row.path), tmpName, sep)
+        try {
+            await props.backend.rename(p.row.path, tmpPath)
+            p.currentPath = tmpPath
+        } catch (e: any) {
+            failed.push(`${p.row.name}: ${e?.message || e}`)
+            p.currentPath = ''
+        }
+    }
+    for (const p of planned) {
+        if (!p.currentPath) continue
+        const target = joinPathSafe(parentOf(p.row.path), p.name, sep)
+        try {
+            await props.backend.rename(p.currentPath, target)
+            ok++
+        } catch (e: any) {
+            failed.push(`${p.row.name}: ${e?.message || e}`)
+        }
+    }
+    const msg =
+        failed.length === 0
+            ? `已重命名 ${ok} 项`
+            : `重命名完成：成功 ${ok} 项，失败 ${failed.length} 项（${failed.slice(0, 3).join('；')}）`
+    notify(failed.length === 0 ? 'success' : 'error', msg)
+    await refresh()
+}
+
+async function compressEntries(list: FileEntry[]) {
+    if (!props.backend.archive || !currentPath.value) return
+    const items = list.filter((e) => !!e.path)
+    if (items.length === 0) {
+        ElMessage.warning('请先选择要压缩的条目')
+        return
+    }
+    if (items.length > 1 && !props.backend.archiveMany) {
+        ElMessage.warning('当前面板不支持一次压缩多个条目')
+        return
+    }
+    const baseName = items.length === 1 ? items[0].name : `${items[0].name}等${items.length}项`
+    const targetName = uniqueName(entries.value.map((e) => e.name), `${baseName}.tar.gz`)
+    const target = joinPathSafe(currentPath.value, targetName, props.backend.sep)
+    const taskKey = trackStart(
+        'compress',
+        items.length === 1 ? `压缩 ${items[0].name}` : `压缩 ${items.length} 项`,
+        items.length,
+    )
+    try {
+        if (items.length === 1) {
+            await props.backend.archive(items[0].path, target)
+        } else {
+            await props.backend.archiveMany!(items.map((i) => i.path), target)
+        }
+        trackDone(taskKey)
+        notify('success', `已压缩：${targetName}`)
+        await refresh()
+        const created = entries.value.find((e) => e.name === targetName)
+        if (created) selected.value = created
+    } catch (e: any) {
+        const msg = `压缩失败：${e?.message || e}`
+        trackFail(taskKey, msg)
+        notify('error', msg)
+    }
+}
+
+async function extractEntries(list: FileEntry[]) {
+    if (!props.backend.extract || !currentPath.value) return
+    const archives = list.filter((e) => !e.isDir && !!archiveExt(e.name))
+    if (archives.length === 0) {
+        ElMessage.warning('所选条目中没有可解压的压缩包')
+        return
+    }
+    const taskKey = trackStart('extract', `解压 ${archives.length} 项`, archives.length)
+    const createdNames: string[] = []
+    let ok = 0
+    const failed: string[] = []
+    for (const entry of archives) {
+        const ext = archiveExt(entry.name)
+        const base = (ext ? entry.name.slice(0, -ext.length) : entry.name).trim() || '解压结果'
+        const used = entries.value.map((e) => e.name).concat(createdNames)
+        const targetName = uniqueName(used, base)
+        const targetDir = joinPathSafe(currentPath.value, targetName, props.backend.sep)
+        try {
+            await props.backend.extract(entry.path, targetDir)
+            createdNames.push(targetName)
+            ok++
+            if (taskKey) transfers.tick(taskKey)
+        } catch (e: any) {
+            failed.push(`${entry.name}: ${e?.message || e}`)
+            if (taskKey) transfers.tick(taskKey, { error: `${entry.name}: ${e?.message || e}` })
+        }
+    }
+    const msg =
+        failed.length === 0
+            ? `已解压 ${ok} 项`
+            : `解压完成：成功 ${ok} 项，失败 ${failed.length} 项（${failed.slice(0, 3).join('；')}）`
+    if (taskKey) {
+        if (failed.length === 0) transfers.finish(taskKey)
+        else transfers.fail(taskKey, msg)
+    }
+    notify(failed.length === 0 ? 'success' : 'error', msg)
+    await refresh()
 }
 
 // 目录右键「计算大小」：本地直接遍历、SFTP 优先服务端 du、FTP 递归 LIST。
@@ -1137,6 +1298,14 @@ function buildMenu(entry: FileEntry | null): (CtxItem | 'divider')[] {
             items.push({ key: 'download-multi', label: `下载选中（${n}）`, icon: Download, disabled: !linked.value })
             items.push('divider')
         }
+        items.push({ key: 'batch-rename', label: `批量重命名（${n}）`, icon: Edit })
+        if (props.backend.archive) {
+            items.push({ key: 'compress-multi', label: `压缩选中为 .tar.gz（${n}）`, icon: Box, disabled: !linked.value })
+            if (selectedRows.value.every((r) => !r.isDir && archiveExt(r.name))) {
+                items.push({ key: 'extract-multi', label: `解压选中（${n}）`, icon: FolderOpened, disabled: !linked.value })
+            }
+        }
+        items.push('divider')
         items.push({ key: 'remove', label: `删除选中（${n}）`, icon: Delete, danger: true })
         return items
     }
@@ -1276,6 +1445,15 @@ async function onCtxPick(item: CtxItem) {
         case 'download-multi':
             emit('action', { action: 'download-multi' })
             break
+        case 'batch-rename':
+            openBatchRename()
+            break
+        case 'compress-multi':
+            await compressEntries(selectedRows.value.slice())
+            break
+        case 'extract-multi':
+            await extractEntries(selectedRows.value.slice())
+            break
         case 'relay-to':
             if (entry) {
                 relayEntry.value = { path: entry.path, name: entry.name, isDir: entry.isDir }
@@ -1305,6 +1483,8 @@ async function cd(path: string) {
         currentPath.value = path
         pathInput.value = path
         entries.value = list
+        scrollTop.value = 0
+        if (vlistRef.value) vlistRef.value.scrollTop = 0
         dirSizes.value = {}
         selected.value = null
         selectedRows.value = []
@@ -1333,14 +1513,10 @@ async function refresh() {
     await cd(currentPath.value)
 }
 
-function onSelect(row: FileEntry | null) {
+// 点击行：单选模式切换当前行；多选模式切换该行的选中状态
+function onRowClick(row: FileEntry, _e?: MouseEvent) {
     selected.value = row
-}
-
-// 多选模式：点击行切换 选中/取消 选中（不弹复选列）
-function onRowClick(row: FileEntry) {
     if (!props.multiSelect) return
-    selected.value = row
     const idx = selectedRows.value.findIndex((r) => r.path === row.path)
     if (idx >= 0) {
         selectedRows.value.splice(idx, 1)
@@ -1349,9 +1525,12 @@ function onRowClick(row: FileEntry) {
     }
 }
 
-// 多选高亮行样式 + 拖放目标目录高亮
+// 选中 / 多选 / 框选预览 / 拖放目标目录高亮
 function rowClassName({ row }: { row: FileEntry }): string {
     const classes: string[] = []
+    if (!props.multiSelect && selected.value?.path === row.path) {
+        classes.push('is-selected')
+    }
     if (props.multiSelect && selectedRows.value.some((r) => r.path === row.path)) {
         classes.push('is-multi-selected')
     }
@@ -1624,6 +1803,14 @@ onMounted(() => {
     } else if (props.connected) {
         goHome()
     }
+    // 监听虚拟列表高度变化，用于计算可视行范围
+    if (vlistRef.value) {
+        viewportHeight.value = vlistRef.value.clientHeight || 400
+        vlistObserver = new ResizeObserver(() => {
+            if (vlistRef.value) viewportHeight.value = vlistRef.value.clientHeight || 400
+        })
+        vlistObserver.observe(vlistRef.value)
+    }
     // 注册外部文件拖放（Wails 原生层解析绝对路径后按坐标转发到这里）
     if (rootRef.value) {
         unregisterDrop = registerDropPanel(rootRef.value, handleExternalFiles)
@@ -1632,6 +1819,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
     clearBoxSelect()
+    vlistObserver?.disconnect()
+    vlistObserver = null
     unregisterDrop?.()
 })
 </script>
@@ -1829,6 +2018,12 @@ onBeforeUnmount(() => {
     font-size: 12px;
 }
 
+.more-rows-btn {
+    flex-shrink: 0;
+    padding: 0 4px;
+    font-size: 12px;
+}
+
 .panel-foot {
     display: flex;
     align-items: center;
@@ -1846,5 +2041,126 @@ onBeforeUnmount(() => {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* ---------- 虚拟滚动文件列表 ---------- */
+.file-table {
+    padding: 0;
+}
+
+.vtable {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+}
+
+.vheader {
+    display: flex;
+    align-items: center;
+    height: 30px;
+    flex-shrink: 0;
+    padding: 0 8px;
+    border-bottom: 1px solid var(--border-color);
+    background: var(--panel-bg);
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.vlist {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    position: relative;
+}
+
+.vlist-phantom {
+    width: 1px;
+    pointer-events: none;
+}
+
+.vlist-viewport {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    will-change: transform;
+}
+
+.vrow {
+    display: flex;
+    align-items: center;
+    height: 28px;
+    box-sizing: border-box;
+    padding: 0 8px;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+
+.vrow:hover {
+    background: var(--hover-bg);
+}
+
+.vrow.is-selected {
+    background: var(--active-bg);
+    color: var(--active-text);
+}
+
+.vrow.is-multi-selected,
+.vrow.is-box-preview {
+    background: var(--active-bg);
+    box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.vrow.is-multi-selected:hover {
+    background: var(--hover-strong);
+}
+
+.vrow.is-drop-target {
+    box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.vcell {
+    min-width: 0;
+    box-sizing: border-box;
+    padding-right: 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+}
+
+.vcol-name {
+    flex: 1;
+}
+
+.vcell.vcol-name .entry-name {
+    min-width: 0;
+    max-width: 100%;
+}
+
+.vcol-size {
+    width: 80px;
+    justify-content: flex-end;
+    text-align: right;
+}
+
+.vcol-time {
+    width: 110px;
+}
+
+.vcol-mode {
+    width: 90px;
+}
+
+.vempty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--text-secondary);
+    pointer-events: none;
 }
 </style>

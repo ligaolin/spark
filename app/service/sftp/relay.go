@@ -52,7 +52,7 @@ func (s *SFTPFileService) RelayTo(srcID, srcPath string, targetID uint, destDir 
 		return "", fmt.Errorf("连接目标服务器失败: %w", err)
 	}
 	defer client.Close()
-	dst, err := sftplib.NewClient(client)
+	dst, err := sftplib.NewClient(client.Client)
 	if err != nil {
 		return "", fmt.Errorf("建立目标 SFTP 会话失败: %w", err)
 	}

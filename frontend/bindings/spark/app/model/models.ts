@@ -234,6 +234,21 @@ export interface SavedConnection {
     "passphrase": string;
 
     /**
+     * 使用本机 SSH Agent 中的密钥认证
+     */
+    "useAgent": boolean;
+
+    /**
+     * 自定义 Agent 套接字路径（可选）
+     */
+    "agentSocket": string;
+
+    /**
+     * OpenSSH 用户证书内容（可选）
+     */
+    "certificate": string;
+
+    /**
      * SSH agent forwarding
      */
     "forwardAgent": boolean;
@@ -247,6 +262,15 @@ export interface SavedConnection {
      * 引用的密钥库密钥 ID（0 = 使用内联私钥）
      */
     "keyId": number;
+
+    /**
+     * "" | socks5 | http
+     */
+    "proxyType": string;
+    "proxyHost": string;
+    "proxyPort": number;
+    "proxyUser": string;
+    "proxyPass": string;
     "defaultDir": string;
 
     /**

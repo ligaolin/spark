@@ -39,10 +39,81 @@ export function Connect(opts: types$0.ConnectOptions): $CancellablePromise<strin
 }
 
 /**
+ * CronAdd 新增一条定时任务。
+ */
+export function CronAdd(id: string, schedule: string, command: string): $CancellablePromise<void> {
+    return $Call.ByID(524797055, id, schedule, command);
+}
+
+/**
+ * CronList 列出当前用户的 crontab 任务。
+ */
+export function CronList(id: string): $CancellablePromise<types$0.CronJob[] | null> {
+    return $Call.ByID(2386208044, id);
+}
+
+/**
+ * CronRemove 删除指定行号的定时任务。
+ */
+export function CronRemove(id: string, lineNo: number): $CancellablePromise<void> {
+    return $Call.ByID(1756626100, id, lineNo);
+}
+
+/**
+ * CronToggle 启用或禁用指定行号的定时任务（通过注释标记实现）。
+ */
+export function CronToggle(id: string, lineNo: number, enabled: boolean): $CancellablePromise<void> {
+    return $Call.ByID(1506830416, id, lineNo, enabled);
+}
+
+/**
+ * CronUpdate 修改指定行号的定时任务，保留其启用/禁用状态。
+ */
+export function CronUpdate(id: string, lineNo: number, schedule: string, command: string): $CancellablePromise<void> {
+    return $Call.ByID(1686481669, id, lineNo, schedule, command);
+}
+
+/**
+ * DeleteLog 删除一个会话日志文件。
+ */
+export function DeleteLog(name: string): $CancellablePromise<void> {
+    return $Call.ByID(2398975475, name);
+}
+
+/**
  * Disconnect closes the session and its underlying SSH connection.
  */
 export function Disconnect(id: string): $CancellablePromise<void> {
     return $Call.ByID(223124034, id);
+}
+
+/**
+ * DockerAction 对指定容器执行 start/stop/restart/pause/unpause/remove。
+ */
+export function DockerAction(id: string, container: string, action: string): $CancellablePromise<void> {
+    return $Call.ByID(1338815982, id, container, action);
+}
+
+/**
+ * DockerContainers 列出会话所在服务器上的所有容器（含已停止的）。
+ */
+export function DockerContainers(id: string): $CancellablePromise<types$0.DockerContainer[] | null> {
+    return $Call.ByID(2492689376, id);
+}
+
+/**
+ * DockerLogs 读取指定容器最近的日志输出。
+ */
+export function DockerLogs(id: string, container: string, lines: number): $CancellablePromise<string> {
+    return $Call.ByID(2629315479, id, container, lines);
+}
+
+/**
+ * InstallShellIntegration 把带标记的集成片段写入远端 shell 的 rc 文件（幂等、可卸载）。
+ * 仅在用户显式调用时执行，应用启动 / 建连不会自动注入任何内容。
+ */
+export function InstallShellIntegration(id: string): $CancellablePromise<types$0.ShellIntegrationInfo> {
+    return $Call.ByID(3905707327, id);
 }
 
 /**
@@ -65,6 +136,20 @@ export function IsConnected(id: string): $CancellablePromise<boolean> {
  */
 export function KillProcess(id: string, pid: number): $CancellablePromise<void> {
     return $Call.ByID(3153935621, id, pid);
+}
+
+/**
+ * ListLogs 列出会话日志目录下的日志文件（按修改时间倒序）。
+ */
+export function ListLogs(): $CancellablePromise<types$0.SessionLogFile[] | null> {
+    return $Call.ByID(1090294227);
+}
+
+/**
+ * LogDirectory 返回终端会话日志的存放目录（设置里的自定义目录或默认目录）。
+ */
+export function LogDirectory(): $CancellablePromise<string> {
+    return $Call.ByID(1882371993);
 }
 
 /**
@@ -96,6 +181,13 @@ export function OpenTunnel(id: string, kind: string, bindAddr: string, target: s
  */
 export function ProcessList(id: string): $CancellablePromise<types$0.ProcessInfo[] | null> {
     return $Call.ByID(1006049921, id);
+}
+
+/**
+ * ReadLog 读取一个会话日志文件的内容（超过 2MB 时只返回末尾 2MB）。
+ */
+export function ReadLog(name: string): $CancellablePromise<string> {
+    return $Call.ByID(3292412350, name);
 }
 
 /**
@@ -137,6 +229,21 @@ export function ServerKey(id: string): $CancellablePromise<string> {
 }
 
 /**
+ * ShellIntegrationStatus 查询当前会话的 shell 类型、rc 文件与片段安装状态。
+ */
+export function ShellIntegrationStatus(id: string): $CancellablePromise<types$0.ShellIntegrationInfo> {
+    return $Call.ByID(2948789078, id);
+}
+
+/**
+ * SignalProcess sends a POSIX signal (TERM/KILL/HUP/INT/QUIT/USR1/USR2/STOP/CONT)
+ * to a remote process by PID.
+ */
+export function SignalProcess(id: string, pid: number, signal: string): $CancellablePromise<void> {
+    return $Call.ByID(2507618369, id, pid, signal);
+}
+
+/**
  * SystemForwardStatus 探测远端防火墙后端、权限与已有的转发规则。
  */
 export function SystemForwardStatus(id: string): $CancellablePromise<types$0.SystemForwardStatus | null> {
@@ -144,10 +251,38 @@ export function SystemForwardStatus(id: string): $CancellablePromise<types$0.Sys
 }
 
 /**
+ * SystemdAction 对指定服务执行 start/stop/restart/reload/enable/disable。
+ */
+export function SystemdAction(id: string, unit: string, action: string): $CancellablePromise<void> {
+    return $Call.ByID(1811030701, id, unit, action);
+}
+
+/**
+ * SystemdLogs 读取指定服务最近的 journal 日志。
+ */
+export function SystemdLogs(id: string, unit: string, lines: number): $CancellablePromise<string> {
+    return $Call.ByID(2997799948, id, unit, lines);
+}
+
+/**
+ * SystemdUnits 列出会话所在服务器上的 systemd 服务单元。
+ */
+export function SystemdUnits(id: string): $CancellablePromise<types$0.SystemdUnit[] | null> {
+    return $Call.ByID(512679538, id);
+}
+
+/**
  * Tunnels returns all tunnels of a session, ordered by creation time.
  */
 export function Tunnels(sessionID: string): $CancellablePromise<types$0.Tunnel[] | null> {
     return $Call.ByID(2393658835, sessionID);
+}
+
+/**
+ * UninstallShellIntegration 从远端 rc 文件移除带标记的集成片段。
+ */
+export function UninstallShellIntegration(id: string): $CancellablePromise<types$0.ShellIntegrationInfo> {
+    return $Call.ByID(2274311358, id);
 }
 
 /**

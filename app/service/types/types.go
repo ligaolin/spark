@@ -25,6 +25,15 @@ type ConnectOptions struct {
 	// an empty PrivateKey, the backend fills PrivateKey/Passphrase before dialing.
 	KeyID uint `json:"keyId"`
 
+	// UseAgent authenticates with keys provided by the local SSH agent instead
+	// of an inline private key / password.
+	UseAgent bool `json:"useAgent"`
+	// AgentSocket optionally overrides the local agent socket / named pipe path.
+	AgentSocket string `json:"agentSocket"`
+	// Certificate holds an OpenSSH user certificate (public cert content, usually
+	// id_xxx-cert.pub) combined with the matching private key or agent key.
+	Certificate string `json:"certificate"`
+
 	// ForwardAgent enables SSH agent forwarding: the remote session can use the
 	// local machine's SSH agent identities (SSH-only).
 	ForwardAgent bool `json:"forwardAgent"`
@@ -36,6 +45,14 @@ type ConnectOptions struct {
 	// Jump lists SSH jump hosts, outermost first. Each hop is a full
 	// ConnectOptions with its own credentials and host key verification.
 	Jump []ConnectOptions `json:"jump"`
+
+	// Optional outbound proxy for the first TCP connection (SSH only):
+	// ProxyType is "" (direct), "socks5" or "http" (HTTP CONNECT).
+	ProxyType string `json:"proxyType"`
+	ProxyHost string `json:"proxyHost"`
+	ProxyPort int    `json:"proxyPort"`
+	ProxyUser string `json:"proxyUser"`
+	ProxyPass string `json:"proxyPass"`
 
 	// Terminal options (SSH only)
 	Rows  int    `json:"rows"`
@@ -51,6 +68,14 @@ type ConnectOptions struct {
 
 	// Optional pre-assigned session id (used to reuse an existing session)
 	SessionID string `json:"sessionId"`
+
+	// RestoreCwd asks the SSH terminal to start in the last known working
+	// directory of this server (tracked from OSC 7 reports / previous defaultDir).
+	RestoreCwd bool `json:"restoreCwd,omitempty"`
+
+	// InitCommand is an optional command line typed into the shell right after
+	// it starts (used e.g. by "docker exec" to enter a container in a new tab).
+	InitCommand string `json:"initCommand,omitempty"`
 }
 
 // FileEntry describes one file system entry (local, SFTP or FTP).
@@ -82,8 +107,9 @@ type MirrorItem struct {
 
 // MirrorDiff 是镜像比较的完整结果。
 type MirrorDiff struct {
-	Items []MirrorItem `json:"items"`
-	Bytes int64        `json:"bytes"` // 待传输文件总大小
+	Items    []MirrorItem `json:"items"`
+	Bytes    int64        `json:"bytes"`              // 待传输文件总大小
+	Warnings []string     `json:"warnings,omitempty"` // 遍历告警（如子目录不可读已跳过）
 }
 
 // OSUser describes a system account read from /etc/passwd, used by the
@@ -158,6 +184,16 @@ type TerminalExit struct {
 	SessionID string `json:"sessionId"`
 	Code      int    `json:"code"`
 	Error     string `json:"error,omitempty"`
+	// Unexpected 为 true 表示连接异常断开（网络中断 / 保活超时等），而非用户
+	// 主动退出 shell 或主动断开；前端据此决定是否自动重连。
+	Unexpected bool `json:"unexpected,omitempty"`
+}
+
+// SessionLogFile describes one persisted terminal session log file.
+type SessionLogFile struct {
+	Name    string    `json:"name"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modTime"`
 }
 
 // SessionClosed is emitted when a connection dies (detected by keep-alive)
@@ -166,6 +202,14 @@ type SessionClosed struct {
 	SessionID string `json:"sessionId"`
 	Type      string `json:"type"` // sftp | ftp
 	Reason    string `json:"reason,omitempty"`
+}
+
+// ShellIntegrationInfo 描述当前 SSH 会话的 Shell 集成状态。
+type ShellIntegrationInfo struct {
+	Shell     string `json:"shell"`     // bash | zsh | fish
+	RcFile    string `json:"rcFile"`    // 远端 rc 文件绝对路径
+	Installed bool   `json:"installed"` // 是否已写入带标记的片段
+	Snippet   string `json:"snippet"`   // 片段内容（供预览 / 复制）
 }
 
 // TransferProgress is emitted while files are uploaded/downloaded.
@@ -400,9 +444,10 @@ type AgentOutput struct {
 
 // AgentDone reports the agent turn completion.
 type AgentDone struct {
-	SessionID string `json:"sessionId"`
-	Summary   string `json:"summary,omitempty"`
-	Error     string `json:"error,omitempty"`
+	SessionID string      `json:"sessionId"`
+	Summary   string      `json:"summary,omitempty"`
+	Error     string      `json:"error,omitempty"`
+	Usage     *TokenUsage `json:"usage,omitempty"`
 }
 
 // AgentConversationInfo is one persisted AI conversation of a server.
@@ -456,8 +501,9 @@ type StreamChunk struct {
 
 // WSConnectRequest is the input for WebSocket client connect.
 type WSConnectRequest struct {
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
+	URL      string            `json:"url"`
+	Headers  map[string]string `json:"headers"`
+	Insecure bool              `json:"insecure,omitempty"` // skip TLS certificate verification
 }
 
 // WSConnectResult is the result of WSConnect.
@@ -604,7 +650,9 @@ type StressTestResult struct {
 	Duration int64             `json:"duration"` // wall-clock ms
 	QPS      float64           `json:"qps"`
 	Latency  StressTestLatency `json:"latency"`
-	Statuses map[string]int64  `json:"statuses"` // e.g. {"200": 150, "500": 2}
+	Statuses map[string]int64  `json:"statuses"`           // e.g. {"200": 150, "500": 2}
+	Canceled bool              `json:"canceled,omitempty"` // 用户主动停止
+	Error    string            `json:"error,omitempty"`    // 参数错误等
 }
 
 // BatchExecResult is the per-server outcome of a batch command run.
@@ -616,6 +664,56 @@ type BatchExecResult struct {
 	Error    string `json:"error"`
 	ExitCode int    `json:"exitCode"`
 	Duration int64  `json:"duration"` // milliseconds
+}
+
+// TokenUsage 是一次模型请求的 token 用量统计。
+type TokenUsage struct {
+	PromptTokens     int `json:"promptTokens"`
+	CompletionTokens int `json:"completionTokens"`
+	TotalTokens      int `json:"totalTokens"`
+}
+
+// AgentReasoning 是推理模型在一步中输出的思考过程（前端折叠展示）。
+type AgentReasoning struct {
+	SessionID  string `json:"sessionId"`
+	Step       int    `json:"step"`
+	Text       string `json:"text"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+}
+
+// AgentContextInfo 是「引用上下文」一键附加所需的终端信息。
+type AgentContextInfo struct {
+	Cwd          string `json:"cwd"`
+	RecentOutput string `json:"recentOutput"`
+}
+
+// SystemdUnit 描述 systemd 的一个服务单元（运维面板使用）。
+type SystemdUnit struct {
+	Unit        string `json:"unit"`
+	Load        string `json:"load"`
+	Active      string `json:"active"`
+	Sub         string `json:"sub"`
+	Description string `json:"description"`
+}
+
+// DockerContainer 描述 Docker 的一个容器（运维面板使用）。
+type DockerContainer struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Image   string `json:"image"`
+	State   string `json:"state"`
+	Status  string `json:"status"`
+	Ports   string `json:"ports"`
+	Created string `json:"created"`
+}
+
+// CronJob describes one entry in the current user's crontab.
+// LineNo is the 1-based line number in the raw crontab, used as its stable ID.
+type CronJob struct {
+	LineNo   int    `json:"lineNo"`
+	Schedule string `json:"schedule"`
+	Command  string `json:"command"`
+	Enabled  bool   `json:"enabled"`
 }
 
 // NewID returns a random hexadecimal session id.

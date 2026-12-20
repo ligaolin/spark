@@ -11,8 +11,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net"
-	"strconv"
 	"strings"
 
 	"spark/app/model"
@@ -29,11 +27,32 @@ type SSHKeyService struct{}
 // ServiceName implements application.ServiceName.
 func (s *SSHKeyService) ServiceName() string { return "SSHKeyService" }
 
-// List returns all managed keys, newest first.
+// List returns all managed keys, newest first. Private key material is never
+// included: it is loaded on demand via GetPrivateKey after the user confirms.
 func (s *SSHKeyService) List() ([]model.SSHKey, error) {
 	var list []model.SSHKey
-	err := db.GetDB().Order("created_at desc").Find(&list).Error
-	return list, err
+	if err := db.GetDB().Order("created_at desc").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].PrivateKey = ""
+		list[i].Passphrase = ""
+	}
+	return list, nil
+}
+
+// GetPrivateKey returns the decrypted private key PEM of one managed key.
+// Kept as a separate call so listing keys never ships private key material
+// to the frontend.
+func (s *SSHKeyService) GetPrivateKey(id uint) (string, error) {
+	if id == 0 {
+		return "", errors.New("密钥 ID 不能为空")
+	}
+	var key model.SSHKey
+	if err := db.GetDB().First(&key, id).Error; err != nil {
+		return "", errors.New("密钥不存在")
+	}
+	return key.PrivateKey, nil
 }
 
 // Generate creates a new key pair (ed25519 or rsa) and persists it.
@@ -179,17 +198,14 @@ func (s *SSHKeyService) Deploy(keyID, connID uint) (string, error) {
 		return "", errors.New("连接未配置主机地址")
 	}
 
+	// 复用统一的拨号逻辑：解析托管密钥、跳板机链与前置代理
 	opts := sshconn.Resolve(sshconn.OptionsFromSaved(cn))
-	cfg, err := sshlib.BuildClientConfig(opts)
-	if err != nil {
-		return "", err
-	}
-	port := cn.Port
+	port := opts.Port
 	if port <= 0 || port > 65535 {
 		port = 22
 	}
-	addr := net.JoinHostPort(cn.Host, strconv.Itoa(port))
-	client, err := xssh.Dial("tcp", addr, cfg)
+	addr := fmt.Sprintf("%s:%d", cn.Host, port)
+	client, err := sshlib.Dial(opts)
 	if err != nil {
 		if hk := sshlib.AsHostKeyError(err); hk != nil {
 			return "", fmt.Errorf("主机密钥校验未通过，请先在终端中连接并信任该服务器：%w", hk)

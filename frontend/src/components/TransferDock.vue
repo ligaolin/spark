@@ -12,6 +12,8 @@
           <el-icon v-if="item.status === 'running'">
             <Loading class="is-loading" />
           </el-icon>
+          <el-icon v-else-if="item.status === 'paused'"><VideoPause /></el-icon>
+          <el-icon v-else-if="item.status === 'canceled'"><CircleClose /></el-icon>
           <el-icon v-else-if="item.status === 'done'"><CircleCheckFilled /></el-icon>
           <el-icon v-else><CircleCloseFilled /></el-icon>
         </span>
@@ -19,13 +21,35 @@
           <div class="tf-line">
             <span class="tf-name" :title="item.label">{{ item.label }}</span>
             <span class="tf-meta">
-              {{ opLabel(item.op) }}
+              {{
+                item.status === 'paused'
+                  ? '已暂停'
+                  : item.status === 'canceled'
+                    ? '已取消'
+                    : opLabel(item.op)
+              }}
               <template v-if="item.fileTotal > 0">
                 · {{ item.fileDone }}/{{ item.fileTotal }}
               </template>
               <template v-if="item.totalBytes > 0">
                 · {{ formatSize(item.doneBytes) }}/{{ formatSize(item.totalBytes) }}
               </template>
+            </span>
+            <span v-if="canControl(item)" class="tf-actions">
+              <el-button v-if="item.status === 'running'" link size="small" @click="pause(item)">
+                暂停
+              </el-button>
+              <el-button v-else-if="item.status === 'paused'" link size="small" @click="resume(item)">
+                继续
+              </el-button>
+              <el-button
+                v-if="item.status === 'running' || item.status === 'paused'"
+                link
+                size="small"
+                @click="cancel(item)"
+              >
+                取消
+              </el-button>
             </span>
           </div>
           <el-progress
@@ -42,8 +66,9 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Loading, CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
-import { useTransfersStore, type TransferKind } from '../stores/transfers'
+import { ElMessage } from 'element-plus'
+import { Loading, CircleCheckFilled, CircleCloseFilled, CircleClose, VideoPause } from '@element-plus/icons-vue'
+import { useTransfersStore, type TransferKind, type TransferTask } from '../stores/transfers'
 import { formatSize } from '../types'
 
 const props = defineProps<{
@@ -72,6 +97,30 @@ const items = computed(() => {
     (t) => (!scopes || scopes.has(t.scope)) && (!kinds || kinds.has(t.kind)),
   )
 })
+
+function canControl(item: TransferTask): boolean {
+  return (item.kind === 'sftp' || item.kind === 'ftp') && (item.op === 'upload' || item.op === 'download')
+}
+
+async function pause(item: TransferTask) {
+  try {
+    await store.pause(item.key)
+  } catch (e: any) {
+    ElMessage.error(`暂停失败：${e?.message || e}`)
+  }
+}
+
+async function resume(item: TransferTask) {
+  try {
+    await store.resume(item.key)
+  } catch (e: any) {
+    ElMessage.error(`继续失败：${e?.message || e}`)
+  }
+}
+
+async function cancel(item: TransferTask) {
+  await store.cancel(item.key)
+}
 
 function opLabel(op: string): string {
   switch (op) {
@@ -169,6 +218,25 @@ function opLabel(op: string): string {
   color: var(--text-secondary);
   flex-shrink: 0;
   font-size: 11.5px;
+}
+
+.tf-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.tf-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.tf-icon.paused {
+  color: #e6a23c;
+}
+
+.tf-icon.canceled {
+  color: var(--text-muted);
 }
 
 .tf-err {

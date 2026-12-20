@@ -136,9 +136,9 @@
                             <el-table-column label="操作" align="right" width="180">
                                 <template #default="{ row }">
                                     <div class="conn-actions">
-                                        <el-button v-if="row.type === 'ssh' && hasTerminalRoute" size="small" type="primary" plain
+                                        <el-button v-if="row.type === 'ssh'" size="small" type="primary" plain
                                             @click="openTerminal(row)">ssh</el-button>
-                                        <el-button v-if="row.type === 'ftp' && hasFtpRoute" size="small" @click="openFtp(row)">FTP</el-button>
+                                        <el-button v-if="row.type === 'ftp'" size="small" @click="openFtp(row)">FTP</el-button>
                                         <el-button size="small" @click="openEdit(row)">编辑</el-button>
                                         <el-button size="small" type="danger" plain @click="remove(row)">删除</el-button>
                                     </div>
@@ -221,17 +221,12 @@ import SshConfigImport from '../components/SshConfigImport.vue'
 import BatchExecDialog from '../components/BatchExecDialog.vue'
 import { useConnectionsStore } from '../stores/connections'
 import { useTerminalStore } from '../stores/terminal'
-import { useSettingsStore } from '../stores/settings'
 import { makeConnectOptions, makeSavedConnection, HostKeyService } from '../utils/wails'
 import type { ConnectOptions, SavedConnection, HostKeyInfo } from '../utils/wails'
 
 const router = useRouter()
 const connStore = useConnectionsStore()
 const termStore = useTerminalStore()
-const settings = useSettingsStore()
-
-const hasTerminalRoute = computed(() => !settings.hiddenMenuPaths.has('/terminal'))
-const hasFtpRoute = computed(() => !settings.hiddenMenuPaths.has('/ftp'))
 
 // 分组筛选哨兵值
 const ALL = '__all__'
@@ -438,6 +433,9 @@ async function onQuickConnect(opts: ConnectOptions, save: boolean) {
                     privateKey: opts.privateKey,
                     passphrase: opts.passphrase,
                     keyId: opts.keyId || 0,
+                    useAgent: !!opts.useAgent,
+                    agentSocket: opts.agentSocket || '',
+                    certificate: opts.certificate || '',
                     forwardAgent: opts.forwardAgent,
                     jumpId: opts.jumpId,
                     defaultDir: opts.defaultDir || '',
@@ -461,6 +459,9 @@ function connToOpts(conn: SavedConnection): ConnectOptions {
         privateKey: conn.privateKey,
         passphrase: conn.passphrase,
         keyId: conn.keyId ?? 0,
+        useAgent: !!conn.useAgent,
+        agentSocket: conn.agentSocket || '',
+        certificate: conn.certificate || '',
         forwardAgent: conn.forwardAgent,
         jumpId: conn.jumpId ?? 0,
         defaultDir: conn.defaultDir,
@@ -468,7 +469,27 @@ function connToOpts(conn: SavedConnection): ConnectOptions {
     })
 }
 
+// 密文未能解开的凭据（enc: 前缀）不能用于登录，否则只会得到含糊的“认证失败”
+function hasUndecryptedCredential(conn: SavedConnection): boolean {
+    return (
+        conn.password.startsWith('enc:') ||
+        conn.passphrase.startsWith('enc:') ||
+        conn.privateKey.startsWith('enc:')
+    )
+}
+
+function blockUndecrypted(conn: SavedConnection): boolean {
+    if (!hasUndecryptedCredential(conn)) return false
+    ElMessage.error({
+        message: `连接「${conn.name}」的凭据无法解密（同步密钥不匹配或数据来自其他机器），请先在「编辑」中重新填写密码/私钥`,
+        duration: 6000,
+        showClose: true,
+    })
+    return true
+}
+
 function openTerminal(conn: SavedConnection) {
+    if (blockUndecrypted(conn)) return
     termStore.addTab(connToOpts(conn), conn.id ?? undefined, conn.name)
     // 通知终端页：展开右侧面板并切到 SFTP 页（打开 SSH 默认两个都打开）
     sessionStorage.setItem('spark:open-terminal-panel', '1')
@@ -476,6 +497,7 @@ function openTerminal(conn: SavedConnection) {
 }
 
 function openFtp(conn: SavedConnection) {
+    if (blockUndecrypted(conn)) return
     sessionStorage.setItem('spark:auto-connect', JSON.stringify({ mode: 'ftp', conn }))
     router.push('/ftp')
 }

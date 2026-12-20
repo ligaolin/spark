@@ -7,12 +7,14 @@
 //     对按 Host/SNI 严格区分虚拟主机的站点可能打不开（普通内网服务通常无此限制）。
 //   - 链接协议（http/https）决定本地 URL 的协议与默认端口，转发本身不感知协议：
 //     目标实际是 http 却写成 https（或反之）时页面会报协议错误，但隧道是通的。
+//
+// 转发核心（accept 循环、双向半关闭转发、传输断开检测）复用 sshtunnel 包，
+// 这里负责按「连接 + 目标」复用隧道、端口记忆、心跳摘除与本地 URL 记账。
 package sites
 
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"sort"
@@ -25,9 +27,7 @@ import (
 	"spark/app/service/db"
 	"spark/app/service/sshconn"
 	"spark/app/service/sshlib"
-	"spark/app/service/types"
-
-	xssh "golang.org/x/crypto/ssh"
+	"spark/app/service/sshtunnel"
 )
 
 // tunnelKeepAlive 是隧道心跳间隔。心跳既防止空闲连接被中间设备掐断，也用来
@@ -35,16 +35,14 @@ import (
 // 做成变量以便测试调小。
 var tunnelKeepAlive = 25 * time.Second
 
-// tunnelRelayDrain 是一个方向结束后，等另一个方向把剩余数据传完的最长时间。
-const tunnelRelayDrain = 30 * time.Second
-
 // TunnelInfo 描述一个已建立的 SSH 本地端口转发。
 type TunnelInfo struct {
 	ID             string `json:"id"`
 	ConnectionID   uint   `json:"connectionId"`
 	ConnectionName string `json:"connectionName"`
-	Target         string `json:"target"`   // 远程目标 host:port
-	LocalURL       string `json:"localUrl"` // 可在本机浏览器打开的 URL
+	Target         string `json:"target"`    // 远程目标 host:port
+	LocalURL       string `json:"localUrl"`  // 可在本机浏览器打开的 URL（直连本地端口）
+	SourceURL      string `json:"sourceUrl"` // 原始站点 URL（经本地代理打开时保留真实 Host）
 	LastError      string `json:"lastError,omitempty"`
 }
 
@@ -55,8 +53,9 @@ type sshTunnel struct {
 	connName  string
 	target    string // 服务器侧目标 host:port
 	localAddr string // 本机监听地址（127.0.0.1:port）
-	listener  net.Listener
-	client    *xssh.Client
+	sourceURL string // 原始站点 URL
+	client    *sshlib.Client
+	tunnel    *sshtunnel.Tunnel
 	stopKA    chan struct{}
 	kaOnce    sync.Once
 
@@ -117,26 +116,9 @@ func (s *SiteService) OpenTunnel(connectionID uint, targetURL string) (TunnelInf
 		return t.touch(scheme, path), nil
 	}
 
-	sshPort := conn.Port
-	if sshPort <= 0 || sshPort > 65535 {
-		sshPort = 22
-	}
-	opts := types.ConnectOptions{
-		Host:       conn.Host,
-		Port:       sshPort,
-		Username:   conn.Username,
-		Password:   conn.Password,
-		UseKey:     conn.UseKey,
-		PrivateKey: conn.PrivateKey,
-		Passphrase: conn.Passphrase,
-		JumpID:     conn.JumpID,
-		KeyID:      conn.KeyID,
-	}
-	config, err := sshlib.BuildClientConfig(sshconn.Resolve(opts))
-	if err != nil {
-		return TunnelInfo{}, err
-	}
-	client, err := xssh.Dial("tcp", net.JoinHostPort(conn.Host, strconv.Itoa(sshPort)), config)
+	// 解析托管密钥、跳板机链与前置代理，与终端/SFTP 连接保持同一套拨号逻辑
+	opts := sshconn.Resolve(sshconn.OptionsFromSaved(conn))
+	client, err := sshlib.Dial(opts)
 	if err != nil {
 		if sshlib.AsHostKeyError(err) != nil {
 			return TunnelInfo{}, errors.New("主机密钥未校验，请先在「SSH 终端」连接一次该主机并确认指纹")
@@ -154,18 +136,19 @@ func (s *SiteService) OpenTunnel(connectionID uint, targetURL string) (TunnelInf
 	if strings.TrimSpace(name) == "" {
 		name = conn.Host
 	}
+	tun := sshtunnel.NewWithListener(client.Client, sshtunnel.KindLocal, ln, target, "", "")
 	t := &sshTunnel{
 		connID:    connectionID,
 		connName:  name,
 		target:    target,
 		localAddr: ln.Addr().String(),
-		listener:  ln,
+		sourceURL: buildTunnelSourceURL(scheme, host, port, path),
 		client:    client,
+		tunnel:    tun,
 		stopKA:    make(chan struct{}),
 	}
+	tun.SetOnTransportDead(func() { t.shutdown("SSH 连接已断开，隧道已自动关闭") })
 	registerTunnel(t)
-
-	go t.acceptLoop(target)
 	go t.keepAliveLoop()
 	return t.touch(scheme, path), nil
 }
@@ -253,13 +236,18 @@ func (t *sshTunnel) touch(scheme, path string) TunnelInfo {
 func (t *sshTunnel) snapshot() TunnelInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	errMsg := t.lastErr
+	if errMsg == "" && t.tunnel != nil {
+		errMsg = t.tunnel.LastError()
+	}
 	return TunnelInfo{
 		ID:             t.id,
 		ConnectionID:   t.connID,
 		ConnectionName: t.connName,
 		Target:         t.target,
 		LocalURL:       t.lastURL,
-		LastError:      t.lastErr,
+		SourceURL:      t.sourceURL,
+		LastError:      errMsg,
 	}
 }
 
@@ -267,19 +255,6 @@ func (t *sshTunnel) isClosed() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.closed
-}
-
-// setLastError 记录最近一次转发失败原因（隧道本身仍在监听，不改状态）。
-func (t *sshTunnel) setLastError(msg string) {
-	t.mu.Lock()
-	t.lastErr = msg
-	t.mu.Unlock()
-}
-
-func (t *sshTunnel) clearLastError() {
-	t.mu.Lock()
-	t.lastErr = ""
-	t.mu.Unlock()
 }
 
 // shutdown 关闭监听与 SSH 连接，并把隧道从活动列表摘除。可重复调用。
@@ -296,7 +271,8 @@ func (t *sshTunnel) shutdown(reason string) {
 	t.mu.Unlock()
 
 	t.kaOnce.Do(func() { close(t.stopKA) })
-	_ = t.listener.Close()
+	t.tunnel.Close()
+	dropTunnelTransport(t.localAddr)
 	_ = t.client.Close()
 	unregisterTunnel(t.id)
 }
@@ -312,74 +288,64 @@ func (t *sshTunnel) keepAliveLoop() {
 	})
 }
 
-func (t *sshTunnel) acceptLoop(target string) {
-	for {
-		local, err := t.listener.Accept()
-		if err != nil {
-			return
-		}
-		go t.handle(local, target)
+// buildTunnelSourceURL 还原用户填写的站点 URL（默认端口省略，其它端口保留）。
+func buildTunnelSourceURL(scheme, host string, port int, path string) string {
+	h := host
+	if strings.Contains(host, ":") {
+		h = "[" + host + "]"
 	}
+	defaultPort := (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+	if !defaultPort {
+		h = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if path == "" {
+		path = "/"
+	}
+	return scheme + "://" + h + path
 }
 
-func (t *sshTunnel) handle(local net.Conn, target string) {
-	defer local.Close()
-
-	remote, err := t.client.Dial("tcp", target)
-	if err != nil {
-		t.setLastError(fmt.Sprintf("连接目标 %s 失败：%v", target, err))
-		// SSH 通道本身没了就整体收摊，别留一条点不开的隧道
-		if isSSHTransportDead(err) {
-			t.shutdown("SSH 连接已断开，隧道已自动关闭")
-		}
-		return
+// tunnelLocalAddrForURL 检查是否存在匹配该 URL（按 host:port，含默认端口推导）
+// 的活动 SSH 隧道，返回其本地监听地址。HTTP 代理据此把请求经隧道回源，
+// 同时保留 URL 里的原始 Host / SNI，避免面板的域名绑定校验失败。
+func tunnelLocalAddrForURL(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
 	}
-	defer remote.Close()
-	t.clearLastError()
-	relayTunnel(local, remote)
-}
-
-// relayTunnel 双向拷贝。任一方向读到 EOF 时先半关闭对端写方向（把 EOF 传过去），
-// 再等另一个方向把剩余数据传完；只等一个方向就整体关闭会截断响应。
-func relayTunnel(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(b, a); closeWriteHalf(b); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(a, b); closeWriteHalf(a); done <- struct{}{} }()
-	<-done
-	select {
-	case <-done:
-	case <-time.After(tunnelRelayDrain):
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "ws":
+		scheme = "http"
+	case "wss":
+		scheme = "https"
 	}
-}
-
-// closeWriteHalf 半关闭连接（只发 FIN）。不支持的连接类型退化为整体关闭。
-func closeWriteHalf(c net.Conn) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-		return
+	host := u.Hostname()
+	if host == "" {
+		return "", false
 	}
-	_ = c.Close()
-}
-
-// isSSHTransportDead 判断 Dial 报错是不是「SSH 连接已经没了」，
-// 用来区分「目标服务没起来（隧道还能用）」和「隧道本身断了」。
-func isSSHTransportDead(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	for _, s := range []string{
-		"use of closed network connection",
-		"ssh: disconnect",
-		"connection lost",
-		"broken pipe",
-		"eof",
-	} {
-		if strings.Contains(msg, s) {
-			return true
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
 		}
 	}
-	return false
+	want := net.JoinHostPort(host, port)
+	tunnelMu.Lock()
+	defer tunnelMu.Unlock()
+	var picked *sshTunnel
+	for _, t := range tunnels {
+		if !strings.EqualFold(t.target, want) || t.isClosed() {
+			continue
+		}
+		if picked == nil || t.seq < picked.seq {
+			picked = t
+		}
+	}
+	if picked == nil {
+		return "", false
+	}
+	return picked.localAddr, true
 }
 
 // parseTunnelTarget 解析站点链接，返回协议、目标主机、端口与路径（含查询串）。

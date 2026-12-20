@@ -60,8 +60,12 @@ func (s *SettingsService) GetAll() (map[string]string, error) {
 
 // loadLocked reads all settings into the cache. Caller must hold cacheMu.
 func loadLocked() error {
+	conn := db.GetDB()
+	if conn == nil {
+		return errors.New("数据库尚未初始化")
+	}
 	var list []model.Setting
-	if err := db.GetDB().Find(&list).Error; err != nil {
+	if err := conn.Find(&list).Error; err != nil {
 		return err
 	}
 	m := make(map[string]string, len(list))
@@ -159,6 +163,18 @@ func GetFloat(key string, def float64) float64 {
 // table. main() re-registers autostart on every startup while it is "1", which
 // keeps the Windows Run key pointing at the current executable across updates.
 const KeyAutoStartEnabled = "autostart.enabled"
+
+// KeyTransferSpeedLimitKB 是 SFTP / FTP 传输的全局限速（KB/s），0 或空表示不限速。
+const KeyTransferSpeedLimitKB = "transfer.speedLimitKB"
+
+// KeyTransferVerifySHA256 为 "1" 时在每次上传 / 下载完成后比对本地与远端
+// 文件的 SHA-256，发现内容不一致直接报错。默认关闭（大文件会多读一遍远端）。
+const KeyTransferVerifySHA256 = "transfer.verifySha256"
+
+// KeySSHLegacyAlgorithms 为 "1" 时允许使用已被现代版本默认移除的旧版 SSH 算法
+// （ssh-rsa、diffie-hellman-group14-sha1、aes*-cbc 等），用于连接老式交换机/路由器。
+// 默认关闭。
+const KeySSHLegacyAlgorithms = "ssh.legacyAlgorithms"
 
 // SetAutoStart enables or disables launching the app at login/boot.
 // 复用 Wails v3 内置的 AutostartManager（Windows 注册表 Run 键 / macOS

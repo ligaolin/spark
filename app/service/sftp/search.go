@@ -283,7 +283,7 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 		return nil, false
 	}
 	cmd := fmt.Sprintf("find %s -mindepth 1 %s-printf %s 2>/dev/null",
-		shQuote(dir), findPruneExpr, shQuote(`%y\t%s\t%T@\t%p\0`))
+		shQuote(dir), findPruneExprFor(opts.Exclude), shQuote(`%y\t%s\t%T@\t%p\0`))
 
 	session, err := sess.client.NewSession()
 	if err != nil {
@@ -297,6 +297,11 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 	if err := session.Start(cmd); err != nil {
 		return nil, false
 	}
+	stopWatch, waitWatch := watchSearchCancel(st, session)
+	defer func() {
+		close(stopWatch)
+		waitWatch()
+	}()
 
 	results := make([]types.SearchResult, 0, 64)
 	pending := make([]types.SearchResult, 0, searchBatchSize)
@@ -308,8 +313,8 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 	for {
 		if st.cancel.Load() {
 			flush()
-			_ = session.Signal(xssh.SIGKILL)
-			_ = session.Close()
+			killSearchSession(session)
+			_ = session.Wait() // 回收会话协程，避免残留
 			return results, true
 		}
 		rec, rerr := reader.ReadString(0)
@@ -323,8 +328,8 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 				}
 				if len(results) >= fileutil.MaxSearchResults {
 					flush()
-					_ = session.Signal(xssh.SIGKILL)
-					_ = session.Close()
+					killSearchSession(session)
+					_ = session.Wait()
 					return results, true
 				}
 			}
@@ -334,6 +339,12 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 		}
 	}
 	waitErr := session.Wait()
+	if st.cancel.Load() {
+		// 取消导致会话被关闭：不要把「连接关闭」当成 find 不可用去回退重扫
+		flush()
+		sort.Slice(results, func(i, j int) bool { return results[i].Path < results[j].Path })
+		return results, true
+	}
 	if !remoteExitOk(waitErr) && len(results) == 0 {
 		// find 不支持 -printf 等：回退到客户端并发遍历
 		return nil, false
@@ -343,16 +354,43 @@ func (s *SFTPFileService) findNames(sess *sftpSession, dir, pattern string, opts
 	return results, true
 }
 
-// findPruneExpr 为默认排除目录生成 find 的 -prune 表达式（避免进入 node_modules 等）。
-var findPruneExpr = func() string {
+// serverExcludeGlobs 返回可安全下推到服务端 find/grep 的排除模式：只匹配
+// 单个文件名/目录名（不含路径分隔符与 **）的 glob。含路径的模式无法用
+// grep --exclude / find -name 表达，仍由客户端 post-filter 兜底。
+func serverExcludeGlobs(exclude string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, 24)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.Contains(p, "/") || strings.Contains(p, "**") || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range fileutil.ExcludePatterns(exclude) {
+		add(p)
+	}
+	for _, p := range fileutil.DefaultExcludeDirs {
+		add(p)
+	}
+	for _, p := range fileutil.DefaultExcludeFiles {
+		add(p)
+	}
+	return out
+}
+
+// findPruneExprFor 生成 find 的 -prune 表达式：命中的目录不再进入，
+// 命中的文件也不会走到 -printf，从而在服务端直接跳过被排除的条目。
+func findPruneExprFor(exclude string) string {
 	var b strings.Builder
-	for _, d := range fileutil.DefaultExcludeDirs {
+	for _, g := range serverExcludeGlobs(exclude) {
 		b.WriteString("-name ")
-		b.WriteString(shQuote(d))
+		b.WriteString(shQuote(g))
 		b.WriteString(" -prune -o ")
 	}
 	return b.String()
-}()
+}
 
 func parseFindRecord(rec, pattern string, caseSensitive bool, excludes []*regexp.Regexp, rep *searchProgress) *types.SearchResult {
 	parts := strings.SplitN(rec, "\t", 4)
@@ -528,9 +566,13 @@ func (s *SFTPFileService) grepContent(sess *sftpSession, dir, pattern string, op
 	if !opts.CaseSensitive {
 		b.WriteString(" -i")
 	}
-	for _, d := range fileutil.DefaultExcludeDirs {
+	// 把只匹配文件名/目录名的排除 glob 下推给 grep，避免扫描整棵被排除的
+	// 目录树；路径型排除仍由 parseGrepLine 的客户端过滤兜底。
+	for _, g := range serverExcludeGlobs(opts.Exclude) {
 		b.WriteString(" --exclude-dir=")
-		b.WriteString(shQuote(d))
+		b.WriteString(shQuote(g))
+		b.WriteString(" --exclude=")
+		b.WriteString(shQuote(g))
 	}
 	b.WriteString(" -e ")
 	b.WriteString(shQuote(pattern))
@@ -550,6 +592,11 @@ func (s *SFTPFileService) grepContent(sess *sftpSession, dir, pattern string, op
 	if err := session.Start(b.String()); err != nil {
 		return nil, false
 	}
+	stopWatch, waitWatch := watchSearchCancel(st, session)
+	defer func() {
+		close(stopWatch)
+		waitWatch()
+	}()
 
 	results := make([]types.SearchResult, 0, 64)
 	pending := make([]types.SearchResult, 0, searchBatchSize)
@@ -563,8 +610,8 @@ func (s *SFTPFileService) grepContent(sess *sftpSession, dir, pattern string, op
 	for {
 		if st.cancel.Load() {
 			flush()
-			_ = session.Signal(xssh.SIGKILL)
-			_ = session.Close()
+			killSearchSession(session)
+			_ = session.Wait() // 回收会话协程，避免残留
 			return results, true
 		}
 		name, rerr := reader.ReadString(0)
@@ -583,8 +630,8 @@ func (s *SFTPFileService) grepContent(sess *sftpSession, dir, pattern string, op
 				}
 				if len(results) >= fileutil.MaxSearchResults {
 					flush()
-					_ = session.Signal(xssh.SIGKILL)
-					_ = session.Close()
+					killSearchSession(session)
+					_ = session.Wait()
 					return results, true
 				}
 			}
@@ -594,6 +641,17 @@ func (s *SFTPFileService) grepContent(sess *sftpSession, dir, pattern string, op
 		}
 	}
 	waitErr := session.Wait()
+	if st.cancel.Load() {
+		// 取消导致会话被关闭：不要把「连接关闭」当成 grep 不可用去回退重扫
+		flush()
+		sort.Slice(results, func(i, j int) bool {
+			if results[i].Path != results[j].Path {
+				return results[i].Path < results[j].Path
+			}
+			return results[i].LineNo < results[j].LineNo
+		})
+		return results, true
+	}
 	if !remoteExitOk(waitErr) && len(results) == 0 {
 		// grep 不支持 -Z / -F 等：回退到客户端并发读取
 		return nil, false
@@ -641,6 +699,38 @@ func remoteExitOk(err error) bool {
 		return ee.ExitStatus() == 1
 	}
 	return false
+}
+
+// killSearchSession 终止服务端 find/grep 会话（幂等）。
+func killSearchSession(session *xssh.Session) {
+	_ = session.Signal(xssh.SIGKILL)
+	_ = session.Close()
+}
+
+// watchSearchCancel 轮询取消标记并在取消时终止服务端命令。仅靠读循环里的
+// 取消检查不够：ReadString 在命令没有输出时会一直阻塞（内容搜索 grep 尤甚），
+// 用户点取消后要等下一次输出才能生效。返回停止通道与等待函数。
+func watchSearchCancel(st *searchState, session *xssh.Session) (chan struct{}, func()) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if st.cancel.Load() {
+					killSearchSession(session)
+					return
+				}
+			}
+		}
+	}()
+	return stop, wg.Wait
 }
 
 // probeTools 探测服务端是否有可用的 GNU find / grep（每个连接只探测一次）。

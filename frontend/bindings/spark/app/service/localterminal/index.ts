@@ -5,3 +5,7 @@ import * as LocalTerminalService from "./localterminalservice.js";
 export {
     LocalTerminalService
 };
+
+export type {
+    ShellOption
+} from "./models.js";

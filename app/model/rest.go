@@ -1,12 +1,37 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"spark/app/service/secure"
+
+	"gorm.io/gorm"
+)
 
 const (
 	TableNameRestFolder    = "rest_folders"
 	TableNameRestRequest   = "rest_requests"
 	TableNameRestFolderEnv = "rest_folder_envs"
 )
+
+func encryptFields(fields ...*string) error {
+	for _, f := range fields {
+		enc, err := secure.Encrypt(*f)
+		if err != nil {
+			return err
+		}
+		*f = enc
+	}
+	return nil
+}
+
+func decryptFields(fields ...*string) {
+	for _, f := range fields {
+		if dec, err := secure.Decrypt(*f); err == nil {
+			*f = dec
+		}
+	}
+}
 
 // RestFolder is a folder node in the REST request tree. Folders and child folders
 // form a multi-level directory structure; leaf nodes are RestRequestModel entries
@@ -23,6 +48,22 @@ type RestFolder struct {
 
 func (*RestFolder) TableName() string {
 	return TableNameRestFolder
+}
+
+// 公共请求头可能包含 Authorization / Cookie 等敏感信息，落库前整列加密。
+func (f *RestFolder) BeforeSave(*gorm.DB) error {
+	return encryptFields(&f.CommonHeaders)
+}
+
+// AfterSave 将内存中的字段恢复为明文，避免调用方拿到密文。
+func (f *RestFolder) AfterSave(*gorm.DB) error {
+	decryptFields(&f.CommonHeaders)
+	return nil
+}
+
+func (f *RestFolder) AfterFind(*gorm.DB) error {
+	decryptFields(&f.CommonHeaders)
+	return nil
 }
 
 // RestFolderEnv stores a named base URL entry for a folder. Each folder can have
@@ -66,4 +107,29 @@ type RestRequestModel struct {
 
 func (*RestRequestModel) TableName() string {
 	return TableNameRestRequest
+}
+
+// 请求头、参数、请求体等可能包含 token / 密码等敏感内容，落库前整列加密。
+func (m *RestRequestModel) BeforeSave(*gorm.DB) error {
+	return encryptFields(
+		&m.Headers, &m.Params, &m.Body, &m.RawBody,
+		&m.FormFields, &m.UrlencodedFields, &m.FormFiles,
+	)
+}
+
+// AfterSave 将内存中的字段恢复为明文，避免调用方拿到密文。
+func (m *RestRequestModel) AfterSave(*gorm.DB) error {
+	decryptFields(
+		&m.Headers, &m.Params, &m.Body, &m.RawBody,
+		&m.FormFields, &m.UrlencodedFields, &m.FormFiles,
+	)
+	return nil
+}
+
+func (m *RestRequestModel) AfterFind(*gorm.DB) error {
+	decryptFields(
+		&m.Headers, &m.Params, &m.Body, &m.RawBody,
+		&m.FormFields, &m.UrlencodedFields, &m.FormFiles,
+	)
+	return nil
 }

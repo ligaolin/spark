@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
-import { EVENTS } from '../utils/wails'
+import { EVENTS, SFTPFileService, FTPFileService, TrayService } from '../utils/wails'
 import { Events } from '@wailsio/runtime'
 import type { TransferProgress } from '../types'
+import { useSettingsStore } from './settings'
 
 export type TransferKind = 'sftp' | 'ftp' | 'editor' | 'local'
 export type TransferOp = 'upload' | 'download' | 'delete' | 'copy' | 'compress' | 'extract'
@@ -16,7 +17,7 @@ export interface TransferTask {
   sessionId: string
   op: TransferOp
   label: string
-  status: 'running' | 'done' | 'error'
+  status: 'running' | 'paused' | 'canceled' | 'done' | 'error'
   error?: string
   fileTotal: number
   fileDone: number
@@ -57,6 +58,51 @@ function normName(name: string): string {
   return name.replace(/\/+$/, '')
 }
 
+// 清理某个任务在本地登记表（进度归属与字节累计）里的记录
+function dropTaskTracking(key: string) {
+  byteMap.delete(key)
+  for (const [sig, k] of expected) {
+    if (k === key) expected.delete(sig)
+  }
+}
+
+// 释放后端传输控制块（不依赖任务仍在列表中，供移除/清空/裁剪时调用）
+function releaseTaskBackend(task: TransferTask) {
+  const svc = task.kind === 'sftp' ? SFTPFileService : task.kind === 'ftp' ? FTPFileService : null
+  if (!svc) return
+  try {
+    void Promise.resolve(svc.ReleaseTransfer(task.key)).catch(() => undefined)
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function opLabel(op: string): string {
+  switch (op) {
+    case 'upload':
+      return '上传'
+    case 'download':
+      return '下载'
+    case 'delete':
+      return '删除'
+    case 'copy':
+      return '复制'
+    case 'compress':
+      return '压缩'
+    case 'extract':
+      return '解压'
+    case 'rename':
+      return '重命名'
+    default:
+      return op
+  }
+}
+
+// 托盘进度同步节流（避免高频进度事件刷屏式跨进程调用）
+let trayTimer: ReturnType<typeof setTimeout> | null = null
+let trayLastAt = 0
+let trayLastText = ''
+
 export const useTransfersStore = defineStore('transfers', {
   state: () => ({
     tasks: [] as TransferTask[],
@@ -94,7 +140,57 @@ export const useTransfersStore = defineStore('transfers', {
         // 后端对单个文件/单个目录的上报是累计值，最后一次上报即当前条目进度
         task.curFraction = p.total > 0 ? Math.min(1, p.done / p.total) : 0
         task.percent = this.calcPercent(task)
+        this.syncTrayProgress()
       })
+    },
+
+    // 把进行中的任务聚合进度同步到系统托盘悬停提示（无任务时清除）
+    syncTrayProgress(force = false) {
+      const active = this.tasks.filter((t) => t.status === 'running' || t.status === 'paused')
+      if (active.length === 0) {
+        if (trayTimer) {
+          clearTimeout(trayTimer)
+          trayTimer = null
+        }
+        if (trayLastText !== '') {
+          trayLastText = ''
+          trayLastAt = Date.now()
+          TrayService.SetTransferProgress(-1, '').catch(() => undefined)
+        }
+        return
+      }
+      const now = Date.now()
+      if (!force && now - trayLastAt < 300) {
+        if (!trayTimer) {
+          const self = this
+          trayTimer = setTimeout(() => {
+            trayTimer = null
+            self.syncTrayProgress(true)
+          }, 300)
+        }
+        return
+      }
+      const percent = Math.round(active.reduce((sum, t) => sum + t.percent, 0) / active.length)
+      const label = active.length === 1 ? `${opLabel(active[0].op)} ${active[0].label}` : `${active.length} 项传输`
+      const text = `${label}|${percent}`
+      if (!force && text === trayLastText) return
+      trayLastText = text
+      trayLastAt = now
+      TrayService.SetTransferProgress(percent, label.slice(0, 40)).catch(() => undefined)
+    },
+
+    // 传输任务结束时发送系统通知（可在设置中关闭）
+    notifyTaskEnd(task: TransferTask) {
+      if (task.status === 'canceled') return
+      const settings = useSettingsStore()
+      if (!settings.transferSystemNotify) return
+      if (task.kind !== 'sftp' && task.kind !== 'ftp' && task.kind !== 'editor' && task.kind !== 'local') return
+      const ok = task.status === 'done'
+      const title = ok ? 'Spark 传输完成' : 'Spark 传输失败'
+      let body = `${task.label}`
+      if (task.fileTotal > 1) body += `（${task.fileDone}/${task.fileTotal} 项）`
+      if (!ok && task.error) body += `：${task.error}`
+      TrayService.Notify(title, body.slice(0, 300)).catch(() => undefined)
     },
 
     latestRunning(sessionId: string, op: string): string | undefined {
@@ -149,8 +245,12 @@ export const useTransfersStore = defineStore('transfers', {
       // 只保留最近 40 条，避免长时间运行后无限增长
       if (this.tasks.length > 40) {
         const removed = this.tasks.splice(0, this.tasks.length - 40)
-        for (const r of removed) byteMap.delete(r.key)
+        for (const r of removed) {
+          releaseTaskBackend(r)
+          dropTaskTracking(r.key)
+        }
       }
+      this.syncTrayProgress()
       return key
     },
 
@@ -173,49 +273,111 @@ export const useTransfersStore = defineStore('transfers', {
         if (!task.error) task.error = opts.error
       }
       task.percent = this.calcPercent(task)
+      this.syncTrayProgress()
+    },
+
+    // 暂停 / 继续 / 取消：SFTP / FTP 的上传下载任务由后端按 taskID 控制，
+    // 暂停时传输阻塞在当前读写处（保留断点偏移），取消时立即中断。
+    async pause(key: string) {
+      const task = this.tasks.find((t) => t.key === key)
+      if (!task || task.status !== 'running') return
+      const svc = task.kind === 'sftp' ? SFTPFileService : task.kind === 'ftp' ? FTPFileService : null
+      if (!svc) return
+      task.status = 'paused'
+      try {
+        const ok = await svc.PauseTransfer(key)
+        if (!ok && task.status === 'paused') task.status = 'running'
+      } catch (e) {
+        task.status = 'running'
+        throw e
+      }
+    },
+
+    async resume(key: string) {
+      const task = this.tasks.find((t) => t.key === key)
+      if (!task || task.status !== 'paused') return
+      const svc = task.kind === 'sftp' ? SFTPFileService : task.kind === 'ftp' ? FTPFileService : null
+      if (!svc) return
+      const ok = await svc.ResumeTransfer(key)
+      if (ok && task.status === 'paused') task.status = 'running'
+    },
+
+    async cancel(key: string) {
+      const task = this.tasks.find((t) => t.key === key)
+      if (!task || (task.status !== 'running' && task.status !== 'paused')) return
+      const svc = task.kind === 'sftp' ? SFTPFileService : task.kind === 'ftp' ? FTPFileService : null
+      if (!svc) return
+      task.status = 'canceled'
+      this.syncTrayProgress(true)
+      try {
+        await svc.CancelTransfer(key)
+      } catch {
+        /* 没有活动传输时忽略 */
+      }
+    },
+
+    // 批次结束释放后端任务控制块（暂停/取消状态随之清除）
+    async releaseBackend(key: string) {
+      const task = this.tasks.find((t) => t.key === key)
+      if (!task) return
+      const svc = task.kind === 'sftp' ? SFTPFileService : task.kind === 'ftp' ? FTPFileService : null
+      if (!svc) return
+      try {
+        await svc.ReleaseTransfer(key)
+      } catch {
+        /* 忽略 */
+      }
     },
 
     finish(key: string) {
       const task = this.tasks.find((t) => t.key === key)
-      if (!task) return
+      if (!task || task.status === 'canceled') return
       task.status = task.fileFailed > 0 ? 'error' : 'done'
       task.percent = 100
       task.fileDone = Math.max(task.fileDone, task.fileTotal)
       task.curFraction = 1
       task.doneBytes = task.totalBytes || task.doneBytes
       // 完成后留在面板里方便查看结果，由用户点“清空”或关闭终端时清理
+      this.syncTrayProgress(true)
+      this.notifyTaskEnd(task)
     },
 
     fail(key: string, error: string) {
       const task = this.tasks.find((t) => t.key === key)
-      if (!task) return
+      if (!task || task.status === 'canceled') return
       task.status = 'error'
       task.error = error
       task.percent = 100
+      this.syncTrayProgress(true)
+      this.notifyTaskEnd(task)
     },
 
     remove(key: string) {
       const idx = this.tasks.findIndex((t) => t.key === key)
-      if (idx >= 0) this.tasks.splice(idx, 1)
-      byteMap.delete(key)
-      for (const [sig, k] of expected) {
-        if (k === key) expected.delete(sig)
+      if (idx >= 0) {
+        const [task] = this.tasks.splice(idx, 1)
+        releaseTaskBackend(task)
       }
+      dropTaskTracking(key)
+      this.syncTrayProgress(true)
     },
 
     clear(scope?: string) {
       if (!scope) {
+        for (const t of this.tasks) releaseTaskBackend(t)
         this.tasks = []
         byteMap.clear()
         expected.clear()
+        this.syncTrayProgress(true)
         return
       }
-      const removed = new Set(this.tasks.filter((t) => t.scope === scope).map((t) => t.key))
+      const removedTasks = this.tasks.filter((t) => t.scope === scope)
       this.tasks = this.tasks.filter((t) => t.scope !== scope)
-      for (const key of removed) byteMap.delete(key)
-      for (const [sig, k] of expected) {
-        if (removed.has(k)) expected.delete(sig)
+      for (const t of removedTasks) {
+        releaseTaskBackend(t)
+        dropTaskTracking(t.key)
       }
+      this.syncTrayProgress(true)
     },
   },
 })

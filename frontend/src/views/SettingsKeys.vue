@@ -421,8 +421,9 @@ async function showPrivate(key: SSHKey) {
     } catch {
         return
     }
+    const pem = await SSHKeyService.GetPrivateKey(key.id)
     textTitle.value = `私钥 · ${key.name}`
-    textValue.value = key.privateKey
+    textValue.value = pem || ''
     textDanger.value = true
     textVisible.value = true
 }

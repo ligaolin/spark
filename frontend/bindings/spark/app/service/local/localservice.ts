@@ -15,6 +15,13 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 import * as types$0 from "../types/models.js";
 
 /**
+ * CancelSearch 请求取消指定 searchId 的本地搜索（尽力而为，已返回的结果仍有效）。
+ */
+export function CancelSearch(searchID: string): $CancellablePromise<void> {
+    return $Call.ByID(1547988602, searchID);
+}
+
+/**
  * Copy copies a local file or directory (recursively) to a new path.
  * The destination parent directory is created when missing.
  */
@@ -107,7 +114,9 @@ export function ReadFile(path: string): $CancellablePromise<string> {
 }
 
 /**
- * ReadTextFile reads a local text file (supports leading ~ for home dir).
+ * ReadTextFile reads a local text file (supports leading ~ for home dir),
+ * with the same size / binary guards as ReadFile so a huge or binary file
+ * cannot be pulled into memory and shipped across the bridge.
  */
 export function ReadTextFile(path: string): $CancellablePromise<string> {
     return $Call.ByID(1981456741, path);
@@ -145,7 +154,17 @@ export function Search(dir: string, pattern: string, mode: string, opts: types$0
 }
 
 /**
- * WriteFile writes text content to a local file.
+ * SearchStream 与 Search 相同，但会通过 sftp:search 事件推送进度与增量结果，
+ * 并可被 CancelSearch(searchID) 取消（与 SFTP 搜索保持同一套前端协议）。
+ */
+export function SearchStream(dir: string, pattern: string, mode: string, searchID: string, opts: types$0.SearchOptions): $CancellablePromise<types$0.SearchResult[] | null> {
+    return $Call.ByID(6255964, dir, pattern, mode, searchID, opts);
+}
+
+/**
+ * WriteFile writes text content to a local file atomically (temp file in the
+ * same directory + rename), preserving existing permissions and following
+ * symlinks so the link itself is not replaced by a regular file.
  */
 export function WriteFile(path: string, content: string): $CancellablePromise<void> {
     return $Call.ByID(73299993, path, content);

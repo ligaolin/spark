@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"spark/app/model"
@@ -120,6 +121,13 @@ type ToolResponse struct {
 	Content   string
 	ToolCalls []ParsedToolCall
 	RawCalls  []ToolCall
+	// Reasoning 是推理模型返回的思考内容（reasoning_content / reasoning），
+	// 用于在界面上折叠展示思考过程，不进入对话历史。
+	Reasoning string
+	// FinishReason 是服务商返回的结束原因（stop / length / tool_calls / content_filter…）。
+	FinishReason string
+	// Usage 是服务商返回的 token 用量（部分流式接口不返回则为 nil）。
+	Usage *types.TokenUsage
 }
 
 // Options tunes a single request. Nil / zero fields fall back to the values
@@ -127,11 +135,272 @@ type ToolResponse struct {
 type Options struct {
 	Temperature *float64 // nil → 用设置里的温度
 	MaxTokens   int      // <=0 → 用设置里的上限
+	Model       string   // 空 → 用设置里的当前模型
 }
 
 // Temp is a helper for building Options with an explicit temperature, since a
 // pointer is needed to distinguish "0" from "not set".
 func Temp(v float64) *float64 { return &v }
+
+// ---------- 流式空闲超时 ----------
+
+// streamIdleTimeout 是流式响应允许的最长无数据时间：模型长时间一个字节都不回时
+// 自动断开，避免界面永远停在"思考中"。测试里可以临时调小。
+var streamIdleTimeout = 120 * time.Second
+
+var errStreamIdle = errors.New("stream idle timeout")
+
+func idleTimeoutError() error {
+	return fmt.Errorf("模型超过 %s 没有返回任何新数据，已自动断开，请重试", streamIdleTimeout)
+}
+
+// idleWatchdog 在每次成功读到数据后重置计时器；超时后调用 cancel 中断底层请求，
+// 并把读取错误标记成 errStreamIdle 以便上层给出准确提示。
+type idleWatchdog struct {
+	r        io.Reader
+	cancel   context.CancelFunc
+	timeout  time.Duration
+	timedOut atomic.Bool
+	mu       sync.Mutex
+	timer    *time.Timer
+}
+
+func newIdleWatchdog(r io.Reader, cancel context.CancelFunc, timeout time.Duration) *idleWatchdog {
+	w := &idleWatchdog{r: r, cancel: cancel, timeout: timeout}
+	w.timer = time.AfterFunc(timeout, func() {
+		w.timedOut.Store(true)
+		cancel()
+	})
+	return w
+}
+
+func (w *idleWatchdog) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	if n > 0 {
+		w.mu.Lock()
+		if w.timer != nil {
+			w.timer.Reset(w.timeout)
+		}
+		w.mu.Unlock()
+	}
+	if err != nil && w.timedOut.Load() {
+		return n, errStreamIdle
+	}
+	return n, err
+}
+
+func (w *idleWatchdog) Stop() {
+	w.mu.Lock()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+}
+
+// ---------- 响应兼容解析 ----------
+
+// respError 兼容各 OpenAI 兼容服务商不同的错误结构：error 可能是对象，
+// 也可能直接是字符串。
+type respError struct {
+	Message string
+	Type    string
+	Code    string
+}
+
+func (e *respError) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		e.Message = s
+		return nil
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	}
+	if err := json.Unmarshal(b, &obj); err != nil {
+		e.Message = string(b)
+		return nil
+	}
+	e.Message = obj.Message
+	if e.Message == "" {
+		e.Message = obj.Msg
+	}
+	e.Type = obj.Type
+	if obj.Code != nil {
+		e.Code = fmt.Sprint(obj.Code)
+	}
+	return nil
+}
+
+func (e *respError) String() string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		return ""
+	}
+	if e.Code != "" {
+		msg += " (code " + e.Code + ")"
+	}
+	return msg
+}
+
+// chatText 兼容 content 的多种形态：字符串、null、或 [{type:"text",text:"..."}]
+// 分片数组。遇到无法识别的形态时按空字符串处理，而不是让整块响应解析失败。
+type chatText string
+
+func (t *chatText) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		*t = ""
+		return nil
+	}
+	switch b[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*t = chatText(s)
+	case '[':
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(b, &parts); err != nil {
+			return err
+		}
+		var sb strings.Builder
+		for _, p := range parts {
+			if p.Text != "" {
+				sb.WriteString(p.Text)
+			}
+		}
+		*t = chatText(sb.String())
+	default:
+		*t = ""
+	}
+	return nil
+}
+
+type streamToolCallDelta struct {
+	Index    int              `json:"index"`
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolCallFunction `json:"function"`
+}
+
+type streamMessage struct {
+	Content          chatText   `json:"content"`
+	ReasoningContent chatText   `json:"reasoning_content"`
+	Reasoning        chatText   `json:"reasoning"`
+	ToolCalls        []ToolCall `json:"tool_calls"`
+}
+
+// streamUsage 是服务商在响应/流末尾返回的 token 用量。
+type streamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+func (u *streamUsage) toTokenUsage() *types.TokenUsage {
+	if u == nil {
+		return nil
+	}
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 && u.TotalTokens == 0 {
+		return nil
+	}
+	total := u.TotalTokens
+	if total == 0 {
+		total = u.PromptTokens + u.CompletionTokens
+	}
+	return &types.TokenUsage{
+		PromptTokens:     u.PromptTokens,
+		CompletionTokens: u.CompletionTokens,
+		TotalTokens:      total,
+	}
+}
+
+// streamChunk 是一条 SSE data 负载（也兼容非流式响应里的 choices/message）。
+type streamChunk struct {
+	Error   *respError   `json:"error"`
+	Message string       `json:"message"`
+	Code    any          `json:"code"`
+	Usage   *streamUsage `json:"usage"`
+	Choices []struct {
+		Delta struct {
+			Content          chatText              `json:"content"`
+			ReasoningContent chatText              `json:"reasoning_content"`
+			Reasoning        chatText              `json:"reasoning"`
+			ToolCalls        []streamToolCallDelta `json:"tool_calls"`
+		} `json:"delta"`
+		Message      streamMessage `json:"message"`
+		FinishReason string        `json:"finish_reason"`
+	} `json:"choices"`
+}
+
+// errText 提取响应块里的错误信息：兼容 {"error":{...}}、{"error":"..."}，以及
+// 部分网关把错误放在顶层 message/code 且没有 choices 的情况。
+func (c *streamChunk) errText() string {
+	if c.Error != nil {
+		if s := c.Error.String(); s != "" {
+			return s
+		}
+	}
+	if len(c.Choices) == 0 && strings.TrimSpace(c.Message) != "" {
+		s := strings.TrimSpace(c.Message)
+		if c.Code != nil {
+			if cs := fmt.Sprint(c.Code); cs != "" && cs != "<nil>" {
+				s += " (code " + cs + ")"
+			}
+		}
+		return s
+	}
+	return ""
+}
+
+// decodeChatCompletionBody 解析一个非流式的 chat.completions 响应体。
+// 兼容 HTTP 200 却在 body 里返回 error 的网关，以及 content 为分片数组的响应。
+func decodeChatCompletionBody(r io.Reader) (content, reasoning, finishReason string, calls []ToolCall, usage *types.TokenUsage, err error) {
+	data, rerr := io.ReadAll(io.LimitReader(r, 32<<20))
+	if rerr != nil {
+		return "", "", "", nil, nil, fmt.Errorf("读取响应失败: %w", rerr)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "", "", "", nil, nil, errors.New("模型服务返回了空响应（HTTP 200 但没有内容）")
+	}
+	var out streamChunk
+	if jerr := json.Unmarshal(data, &out); jerr != nil {
+		return "", "", "", nil, nil, fmt.Errorf("解析响应失败: %w", jerr)
+	}
+	if msg := out.errText(); msg != "" {
+		return "", "", "", nil, nil, fmt.Errorf("模型服务返回错误：%s", msg)
+	}
+	if len(out.Choices) == 0 {
+		return "", "", "", nil, nil, errors.New("模型响应中没有 choices")
+	}
+	ch := out.Choices[0]
+	content = string(ch.Message.Content)
+	reasoning = string(ch.Message.ReasoningContent)
+	if reasoning == "" {
+		reasoning = string(ch.Message.Reasoning)
+	}
+	finishReason = ch.FinishReason
+	calls = ch.Message.ToolCalls
+	usage = out.Usage.toTokenUsage()
+	return content, reasoning, finishReason, calls, usage, nil
+}
 
 // ---------- 配置 ----------
 
@@ -419,9 +688,11 @@ func (s *AIService) ListModelsForProvider(id uint) ([]string, error) {
 	}
 	key := ""
 	if row.APIKey != "" {
-		if k, err := secure.Decrypt(row.APIKey); err == nil {
-			key = k
+		k, err := secure.Decrypt(row.APIKey)
+		if err != nil {
+			return nil, fmt.Errorf("API 密钥解密失败（密钥可能已变化，请重新填写密钥）: %w", err)
 		}
+		key = k
 	}
 	return fetchModels(row.BaseURL, key)
 }
@@ -533,6 +804,12 @@ func ChatTools(messages []Message, tools []Tool, opts *Options) (ToolResponse, e
 // It blocks until the stream ends. Package-level (not a frontend binding);
 // used by the terminal agent to stream the final reply.
 func StreamMessages(ctx context.Context, messages []Message, opts *Options, onChunk func(string)) error {
+	_, err := (&AIService{}).streamTo(ctx, messages, opts, onChunk)
+	return err
+}
+
+// StreamMessagesWithUsage 与 StreamMessages 相同，但额外返回服务商提供的 token 用量。
+func StreamMessagesWithUsage(ctx context.Context, messages []Message, opts *Options, onChunk func(string)) (*types.TokenUsage, error) {
 	return (&AIService{}).streamTo(ctx, messages, opts, onChunk)
 }
 
@@ -626,6 +903,16 @@ func resolveRequest(cfg types.AIConfig, opts *Options) (temperature float64, max
 	return temperature, maxTokens
 }
 
+// resolveModel 选择本次请求使用的模型：会话级覆盖优先，否则用全局设置。
+func resolveModel(cfg types.AIConfig, opts *Options) string {
+	if opts != nil {
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			return m
+		}
+	}
+	return cfg.Model
+}
+
 // ---------- 请求实现 ----------
 
 type chatRequest struct {
@@ -664,7 +951,7 @@ func (s *AIService) chatTools(messages []Message, tools []Tool, opts *Options) (
 	temperature, maxTokens := resolveRequest(cfg, opts)
 
 	reqBody := toolRequest{
-		Model:       cfg.Model,
+		Model:       resolveModel(cfg, opts),
 		Messages:    messages,
 		Temperature: temperature,
 		Stream:      false,
@@ -703,24 +990,18 @@ func (s *AIService) chatTools(messages []Message, tools []Tool, opts *Options) (
 		return ToolResponse{}, fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
 
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content   string     `json:"content"`
-				ToolCalls []ToolCall `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
+	content, reasoning, finishReason, calls, usage, derr := decodeChatCompletionBody(resp.Body)
+	if derr != nil {
+		return ToolResponse{}, derr
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return ToolResponse{}, fmt.Errorf("解析响应失败: %w", err)
+	result := ToolResponse{
+		Content:      content,
+		Reasoning:    reasoning,
+		FinishReason: finishReason,
+		RawCalls:     calls,
+		Usage:        usage,
 	}
-	if len(out.Choices) == 0 {
-		return ToolResponse{}, errors.New("模型未返回内容")
-	}
-
-	result := ToolResponse{Content: out.Choices[0].Message.Content}
-	result.RawCalls = out.Choices[0].Message.ToolCalls
-	for _, tc := range result.RawCalls {
+	for _, tc := range calls {
 		result.ToolCalls = append(result.ToolCalls, parseToolCall(tc))
 	}
 	return result, nil
@@ -747,7 +1028,7 @@ func (s *AIService) streamTools(
 	temperature, maxTokens := resolveRequest(cfg, opts)
 
 	reqBody := toolRequest{
-		Model:       cfg.Model,
+		Model:       resolveModel(cfg, opts),
 		Messages:    messages,
 		Temperature: temperature,
 		Stream:      true,
@@ -762,7 +1043,11 @@ func (s *AIService) streamTools(
 		return ToolResponse{}, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
+	// 子 context：用户取消（父 ctx）或长时间收不到任何新数据（空闲超时）都会取消请求
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return ToolResponse{}, err
 	}
@@ -782,8 +1067,18 @@ func (s *AIService) streamTools(
 		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return ToolResponse{}, fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
+	wd := newIdleWatchdog(resp.Body, cancel, streamIdleTimeout)
+	defer wd.Stop()
+	return consumeToolStream(ctx, wd, onContent)
+}
 
+// consumeToolStream 解析带工具调用的响应：通常是一条 OpenAI SSE 流，也兼容
+// 服务商忽略 stream=true 直接返回整段 JSON（或 200 响应里返回 error 对象）的情况。
+func consumeToolStream(ctx context.Context, r io.Reader, onContent func(string)) (ToolResponse, error) {
 	var content strings.Builder
+	var reasoning strings.Builder
+	finishReason := ""
+	var usage *types.TokenUsage
 	type callAcc struct {
 		id   string
 		name string
@@ -792,7 +1087,10 @@ func (s *AIService) streamTools(
 	accs := map[int]*callAcc{}
 	order := []int{}
 
-	scanner := bufio.NewScanner(resp.Body)
+	var raw strings.Builder // 尚未见到 data: 行时暂存的原始内容（非流式 JSON 兜底）
+	sawData := false
+
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 scan:
 	for scanner.Scan() {
@@ -801,8 +1099,13 @@ scan:
 		}
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
+			if !sawData {
+				raw.WriteString(line)
+				raw.WriteByte('\n')
+			}
 			continue
 		}
+		sawData = true
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" {
 			continue
@@ -810,28 +1113,28 @@ scan:
 		if data == "[DONE]" {
 			break scan
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []struct {
-						Index    int              `json:"index"`
-						ID       string           `json:"id"`
-						Type     string           `json:"type"`
-						Function ToolCallFunction `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
+		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue // skip keep-alive / malformed lines
 		}
+		if msg := chunk.errText(); msg != "" {
+			return ToolResponse{}, fmt.Errorf("模型服务返回错误：%s", msg)
+		}
+		if u := chunk.Usage.toTokenUsage(); u != nil {
+			usage = u
+		}
 		for _, c := range chunk.Choices {
 			if c.Delta.Content != "" {
-				content.WriteString(c.Delta.Content)
+				content.WriteString(string(c.Delta.Content))
 				if onContent != nil {
-					onContent(c.Delta.Content)
+					onContent(string(c.Delta.Content))
 				}
+			}
+			if rc := string(c.Delta.ReasoningContent) + string(c.Delta.Reasoning); rc != "" {
+				reasoning.WriteString(rc)
+			}
+			if c.FinishReason != "" {
+				finishReason = c.FinishReason
 			}
 			for _, tc := range c.Delta.ToolCalls {
 				acc := accs[tc.Index]
@@ -851,10 +1154,37 @@ scan:
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ToolResponse{}, err
+		if errors.Is(err, errStreamIdle) {
+			return ToolResponse{}, idleTimeoutError()
+		}
+		if ctx.Err() != nil {
+			return ToolResponse{}, errors.New("已停止生成")
+		}
+		return ToolResponse{}, fmt.Errorf("读取响应流失败: %w", err)
 	}
 
-	out := ToolResponse{Content: content.String()}
+	// 整个响应没有任何 data: 行：按非流式 JSON 解析（有些网关忽略 stream=true）
+	if !sawData {
+		contentStr, reasoningStr, finish, calls, bodyUsage, derr := decodeChatCompletionBody(strings.NewReader(raw.String()))
+		if derr != nil {
+			return ToolResponse{}, derr
+		}
+		out := ToolResponse{Content: contentStr, Reasoning: reasoningStr, FinishReason: finish, RawCalls: calls, Usage: bodyUsage}
+		if contentStr != "" && onContent != nil {
+			onContent(contentStr)
+		}
+		for _, tc := range calls {
+			out.ToolCalls = append(out.ToolCalls, parseToolCall(tc))
+		}
+		return out, nil
+	}
+
+	out := ToolResponse{
+		Content:      content.String(),
+		Reasoning:    reasoning.String(),
+		FinishReason: finishReason,
+		Usage:        usage,
+	}
 	for _, idx := range order {
 		acc := accs[idx]
 		if acc == nil {
@@ -899,7 +1229,7 @@ func (s *AIService) complete(messages []Message, jsonMode bool, opts *Options) (
 	temperature, maxTokens := resolveRequest(cfg, opts)
 
 	reqBody := chatRequest{
-		Model:       cfg.Model,
+		Model:       resolveModel(cfg, opts),
 		Messages:    messages,
 		Temperature: temperature,
 		Stream:      false,
@@ -939,20 +1269,11 @@ func (s *AIService) complete(messages []Message, jsonMode bool, opts *Options) (
 		return "", fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
 
-	var out struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	content, _, _, _, _, derr := decodeChatCompletionBody(resp.Body)
+	if derr != nil {
+		return "", derr
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("解析响应失败: %w", err)
-	}
-	if len(out.Choices) == 0 {
-		return "", errors.New("模型未返回内容")
-	}
-	return out.Choices[0].Message.Content, nil
+	return content, nil
 }
 
 func (s *AIService) stream(requestID string, cfg types.AIConfig, apiKey string, msgs []Message) {
@@ -978,19 +1299,19 @@ func (s *AIService) stream(requestID string, cfg types.AIConfig, apiKey string, 
 }
 
 // streamTo performs a synchronous streaming completion with an onChunk callback.
-func (s *AIService) streamTo(ctx context.Context, messages []Message, opts *Options, onChunk func(string)) error {
+func (s *AIService) streamTo(ctx context.Context, messages []Message, opts *Options, onChunk func(string)) (*types.TokenUsage, error) {
 	cfg, err := s.GetConfig()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	apiKey, err := s.apiKey()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	temperature, maxTokens := resolveRequest(cfg, opts)
 
 	reqBody := chatRequest{
-		Model:       cfg.Model,
+		Model:       resolveModel(cfg, opts),
 		Messages:    messages,
 		Temperature: temperature,
 		Stream:      true,
@@ -1000,12 +1321,15 @@ func (s *AIService) streamTo(ctx context.Context, messages []Message, opts *Opti
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setAuth(req, apiKey)
@@ -1013,18 +1337,20 @@ func (s *AIService) streamTo(ctx context.Context, messages []Message, opts *Opti
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return errors.New("已停止生成")
+			return nil, errors.New("已停止生成")
 		}
-		return fmt.Errorf("请求失败: %w", err)
+		return nil, fmt.Errorf("请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
+		return nil, fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
 
-	return parseSSEChunks(ctx, resp.Body, onChunk)
+	wd := newIdleWatchdog(resp.Body, cancel, streamIdleTimeout)
+	defer wd.Stop()
+	return parseSSEChunksWithUsage(ctx, wd, onChunk)
 }
 
 func (s *AIService) doStream(ctx context.Context, requestID string, cfg types.AIConfig, apiKey string, msgs []Message) error {
@@ -1042,16 +1368,18 @@ func (s *AIService) doStream(ctx context.Context, requestID string, cfg types.AI
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	setAuth(req, apiKey)
 
-	// No overall timeout: a stream stays open until it finishes or the request
-	// context is cancelled. Connection setup is bounded by the default
-	// transport's dial timeout.
+	// No overall timeout: a stream stays open until it finishes, is cancelled,
+	// or returns no data for longer than streamIdleTimeout.
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1066,57 +1394,103 @@ func (s *AIService) doStream(ctx context.Context, requestID string, cfg types.AI
 		return fmt.Errorf("API 返回错误（HTTP %d）: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
 
-	return parseSSE(ctx, requestID, resp.Body)
+	wd := newIdleWatchdog(resp.Body, cancelReq, streamIdleTimeout)
+	defer wd.Stop()
+	_, err = parseSSEChunksWithUsage(ctx, wd, func(content string) {
+		emit(requestID, types.AIChatDelta{RequestID: requestID, Delta: content})
+	})
+	return err
 }
 
 // parseSSE consumes an OpenAI-compatible chat.completions SSE stream and emits
 // one "ai:delta" event per content chunk.
-func parseSSE(ctx context.Context, requestID string, r io.Reader) error {
-	return parseSSEChunks(ctx, r, func(content string) {
-		emit(requestID, types.AIChatDelta{RequestID: requestID, Delta: content})
-	})
+func parseSSEChunks(ctx context.Context, r io.Reader, onChunk func(string)) error {
+	_, err := parseSSEChunksWithUsage(ctx, r, onChunk)
+	return err
 }
 
-// parseSSEChunks consumes an OpenAI-compatible SSE stream, invoking onChunk for
-// each content delta.
-func parseSSEChunks(ctx context.Context, r io.Reader, onChunk func(string)) error {
+// parseSSEChunksWithUsage consumes an OpenAI-compatible SSE stream, invoking
+// onChunk for each content delta and returning token usage when the provider
+// reports it. 兼容：SSE 流内返回 error 对象、服务商忽略 stream=true
+// 直接返回整段 JSON、content 为分片数组，以及模型只返回思考内容/空响应。
+func parseSSEChunksWithUsage(ctx context.Context, r io.Reader, onChunk func(string)) (*types.TokenUsage, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var raw strings.Builder
+	sawData := false
+	gotContent := false
+	reasoningSeen := false
+	var usage *types.TokenUsage
 	for scanner.Scan() {
 		if ctx.Err() != nil {
-			return errors.New("已停止生成")
+			return nil, errors.New("已停止生成")
 		}
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
+			if !sawData {
+				raw.WriteString(line)
+				raw.WriteByte('\n')
+			}
 			continue
 		}
+		sawData = true
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" {
 			continue
 		}
 		if data == "[DONE]" {
-			return nil
+			break
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
+		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue // skip keep-alive / malformed lines
 		}
+		if msg := chunk.errText(); msg != "" {
+			return nil, fmt.Errorf("模型服务返回错误：%s", msg)
+		}
+		if u := chunk.Usage.toTokenUsage(); u != nil {
+			usage = u
+		}
 		for _, c := range chunk.Choices {
+			if rc := string(c.Delta.ReasoningContent) + string(c.Delta.Reasoning); rc != "" {
+				reasoningSeen = true
+			}
 			if c.Delta.Content != "" {
-				onChunk(c.Delta.Content)
+				gotContent = true
+				onChunk(string(c.Delta.Content))
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return err
+		if errors.Is(err, errStreamIdle) {
+			return nil, idleTimeoutError()
+		}
+		if ctx.Err() != nil {
+			return nil, errors.New("已停止生成")
+		}
+		return nil, fmt.Errorf("读取响应流失败: %w", err)
 	}
-	return nil
+	if !sawData {
+		// 非流式 JSON 响应（整段 body 或 200 里的 error 对象）
+		content, reasoning, _, _, bodyUsage, derr := decodeChatCompletionBody(strings.NewReader(raw.String()))
+		if derr != nil {
+			return nil, derr
+		}
+		if content != "" {
+			onChunk(content)
+			return bodyUsage, nil
+		}
+		if reasoning != "" {
+			return nil, errors.New("模型只返回了思考内容，没有给出最终回答（通常是推理模型消耗完了 max_tokens，请调大「最大输出」或换一个模型）")
+		}
+	}
+	if !gotContent {
+		if reasoningSeen {
+			return nil, errors.New("模型只返回了思考内容，没有给出最终回答（通常是推理模型消耗完了 max_tokens，请调大「最大输出」或换一个模型）")
+		}
+		return nil, errors.New("模型没有返回任何内容（可能是输出被 max_tokens 截断，或模型服务商返回了空响应）")
+	}
+	return usage, nil
 }
 
 func emit(requestID string, delta types.AIChatDelta) {

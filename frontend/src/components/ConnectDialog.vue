@@ -50,7 +50,7 @@
       </el-form-item>
 
       <el-form-item label="认证方式">
-        <el-switch v-model="form.useKey" active-text="私钥认证" inactive-text="密码认证" />
+        <el-switch v-model="form.useKey" active-text="私钥认证" inactive-text="密码认证" @change="onUseKeyChange" />
       </el-form-item>
 
       <template v-if="form.useKey">
@@ -111,6 +111,21 @@
         </template>
       </template>
 
+      <template v-if="form.type === 'ssh'">
+        <el-form-item label="SSH Agent">
+          <el-switch v-model="form.useAgent" active-text="使用本机 SSH Agent 密钥认证" @change="onUseAgentChange" />
+          <div class="field-tip">使用本机 ssh-agent 中已加载的密钥（Windows 走 OpenSSH ssh-agent 服务，其它平台走 $SSH_AUTH_SOCK）</div>
+        </el-form-item>
+        <el-form-item label="Agent 套接字" v-if="form.useAgent">
+          <el-input v-model="form.agentSocket" placeholder="留空使用默认套接字 / 命名管道（可选）" />
+        </el-form-item>
+        <el-form-item label="SSH 证书" v-if="form.useKey || form.useAgent">
+          <el-input v-model="form.certificate" type="textarea" :rows="3"
+            placeholder="OpenSSH 用户证书内容（通常为 id_xxx-cert.pub，可选）" />
+          <div class="field-tip">由 CA 签发的用户证书（*-cert-v01@openssh.com），与对应私钥或 Agent 密钥配合使用</div>
+        </el-form-item>
+      </template>
+
       <el-form-item label="跳板机" v-if="form.type === 'ssh' && jumpOptions.length">
         <el-select v-model="form.jumpId" clearable placeholder="直连（不使用跳板机）" style="width: 100%">
           <el-option v-for="c in jumpOptions" :key="c.id" :value="c.id"
@@ -118,6 +133,32 @@
         </el-select>
         <div class="field-tip">经跳板机转发连接（ProxyJump）。跳板机自身也可以再配置跳板机，形成多级链路</div>
       </el-form-item>
+
+      <el-form-item label="前置代理" v-if="form.type === 'ssh'">
+        <el-select v-model="form.proxyType" placeholder="不使用代理" style="width: 100%" @change="onProxyTypeChange">
+          <el-option label="不使用代理" value="" />
+          <el-option label="SOCKS5" value="socks5" />
+          <el-option label="HTTP CONNECT" value="http" />
+        </el-select>
+        <div class="field-tip">通过 SOCKS5 / HTTP CONNECT 代理建立首个 TCP 连接，可与跳板机同时使用</div>
+      </el-form-item>
+
+      <template v-if="form.type === 'ssh' && form.proxyType">
+        <div class="row">
+          <el-form-item label="代理主机" class="row-host">
+            <el-input v-model="form.proxyHost" placeholder="代理服务器 IP 或域名" />
+          </el-form-item>
+          <el-form-item label="端口" class="row-port" label-width="50px" style="margin-left: 20px;">
+            <el-input-number v-model="form.proxyPort" :min="1" :max="65535" controls-position="right" />
+          </el-form-item>
+        </div>
+        <el-form-item label="代理用户名">
+          <el-input v-model="form.proxyUser" placeholder="用户名（可选）" />
+        </el-form-item>
+        <el-form-item label="代理密码" v-if="form.proxyUser">
+          <el-input v-model="form.proxyPass" type="password" show-password placeholder="密码（可选）" />
+        </el-form-item>
+      </template>
 
       <el-form-item label="Agent 转发" v-if="form.type === 'ssh'">
         <el-switch v-model="form.forwardAgent" active-text="转发本地 SSH Agent" />
@@ -157,6 +198,7 @@ import { reactive, ref, watch, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { makeConnectOptions, makeSavedConnection, LocalService, ConnService, SSHKeyService } from '../utils/wails'
+import { parseHostKeyError, resolveHostKeyIssue } from '../utils/hostkey'
 import type { ConnectOptions, SavedConnection, SSHKey } from '../utils/wails'
 
 type ConnType = 'ssh' | 'ftp'
@@ -205,12 +247,33 @@ const form = reactive({
   privateKey: '',
   passphrase: '',
   keyId: 0,
+  useAgent: false,
+  agentSocket: '',
+  certificate: '',
   forwardAgent: false,
   jumpId: 0,
+  proxyType: '',
+  proxyHost: '',
+  proxyPort: 1080,
+  proxyUser: '',
+  proxyPass: '',
   defaultDir: '',
   tls: false,
   insecure: false,
 })
+
+function onProxyTypeChange(v: string) {
+  if (v === 'http' && form.proxyPort === 1080) form.proxyPort = 8080
+  if (v === 'socks5' && form.proxyPort === 8080) form.proxyPort = 1080
+}
+
+// 私钥认证与 Agent 认证互斥
+function onUseKeyChange(v: any) {
+  if (v) form.useAgent = false
+}
+function onUseAgentChange(v: any) {
+  if (v) form.useKey = false
+}
 
 const dialogTitle = computed(() => {
   if (props.mode === 'create') return '新建连接'
@@ -298,8 +361,16 @@ watch(
         privateKey: props.connection.privateKey,
         passphrase: props.connection.passphrase,
         keyId: props.connection.keyId ?? 0,
+        useAgent: props.connection.useAgent ?? false,
+        agentSocket: props.connection.agentSocket ?? '',
+        certificate: props.connection.certificate ?? '',
         forwardAgent: props.connection.forwardAgent,
         jumpId: props.connection.jumpId ?? 0,
+        proxyType: props.connection.proxyType ?? '',
+        proxyHost: props.connection.proxyHost ?? '',
+        proxyPort: props.connection.proxyPort || (props.connection.proxyType === 'http' ? 8080 : 1080),
+        proxyUser: props.connection.proxyUser ?? '',
+        proxyPass: props.connection.proxyPass ?? '',
         defaultDir: props.connection.defaultDir,
         tls: props.connection.tls,
         insecure: false,
@@ -318,8 +389,16 @@ watch(
         privateKey: '',
         passphrase: '',
         keyId: 0,
+        useAgent: false,
+        agentSocket: '',
+        certificate: '',
         forwardAgent: false,
         jumpId: 0,
+        proxyType: '',
+        proxyHost: '',
+        proxyPort: 1080,
+        proxyUser: '',
+        proxyPass: '',
         defaultDir: '',
         tls: false,
         insecure: false,
@@ -346,8 +425,16 @@ function toConnectOptions(): ConnectOptions {
     password: form.password,
     useKey: form.useKey,
     ...keyFields(),
+    useAgent: form.type === 'ssh' ? form.useAgent : false,
+    agentSocket: form.type === 'ssh' && form.useAgent ? form.agentSocket.trim() : '',
+    certificate: form.type === 'ssh' && (form.useKey || form.useAgent) ? form.certificate.trim() : '',
     forwardAgent: form.type === 'ssh' ? form.forwardAgent : false,
     jumpId: form.type === 'ssh' ? form.jumpId || 0 : 0,
+    proxyType: form.type === 'ssh' ? form.proxyType : '',
+    proxyHost: form.type === 'ssh' ? form.proxyHost.trim() : '',
+    proxyPort: form.type === 'ssh' ? form.proxyPort || 0 : 0,
+    proxyUser: form.type === 'ssh' ? form.proxyUser.trim() : '',
+    proxyPass: form.type === 'ssh' ? form.proxyPass : '',
     defaultDir: form.defaultDir.trim(),
     tls: form.tls,
     insecure: form.insecure,
@@ -366,8 +453,16 @@ function toSavedConnection(): SavedConnection {
     password: form.password,
     useKey: form.useKey,
     ...keyFields(),
+    useAgent: form.type === 'ssh' ? form.useAgent : false,
+    agentSocket: form.type === 'ssh' && form.useAgent ? form.agentSocket.trim() : '',
+    certificate: form.type === 'ssh' && (form.useKey || form.useAgent) ? form.certificate.trim() : '',
     forwardAgent: form.type === 'ssh' ? form.forwardAgent : false,
     jumpId: form.type === 'ssh' ? form.jumpId || 0 : 0,
+    proxyType: form.type === 'ssh' ? form.proxyType : '',
+    proxyHost: form.type === 'ssh' ? form.proxyHost.trim() : '',
+    proxyPort: form.type === 'ssh' ? form.proxyPort || 0 : 0,
+    proxyUser: form.type === 'ssh' ? form.proxyUser.trim() : '',
+    proxyPass: form.type === 'ssh' ? form.proxyPass : '',
     defaultDir: form.defaultDir.trim(),
     tls: form.tls,
     // 编辑时保留原时间戳；新建时后端自动生成
@@ -425,14 +520,26 @@ async function testConn() {
       return
     }
   }
-  if (form.type === 'ssh' && !form.useKey && !form.password) {
-    ElMessage.warning('请输入密码，或切换为私钥认证')
+  if (form.type === 'ssh' && !form.useKey && !form.useAgent && !form.password) {
+    ElMessage.warning('请输入密码，或切换为私钥 / SSH Agent 认证')
     return
   }
   testing.value = true
   const started = Date.now()
+  const opts = toConnectOptions()
   try {
-    await ConnService.TestConnection(form.type, toConnectOptions())
+    try {
+      await ConnService.TestConnection(form.type, opts)
+    } catch (e: any) {
+      // 后端测试连接同样校验主机密钥：未知/不匹配时先让用户确认指纹再重试
+      if (form.type === 'ssh' && parseHostKeyError(e?.message || String(e))) {
+        const trusted = await resolveHostKeyIssue(e, opts)
+        if (!trusted) throw e
+        await ConnService.TestConnection(form.type, opts)
+      } else {
+        throw e
+      }
+    }
     ElMessage.success(`连接成功（${Date.now() - started} ms）`)
   } catch (e: any) {
     ElMessage({ type: 'error', message: `连接失败：${e?.message || e}`, duration: 8000, showClose: true })

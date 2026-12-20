@@ -69,12 +69,19 @@ func initDatabase() {
 	if err := db.InitDB(); err != nil {
 		log.Fatalf("初始化数据库失败: %v", err)
 	}
-	if cfg, ok := databases.Load(); ok {
+	cfg, ok, cfgErr := databases.LoadChecked()
+	if cfgErr != nil {
+		// 配置文件存在但读取/解密失败：不能静默吞掉，提示用户本次已回退本地库
+		log.Printf("读取数据库配置失败，本次使用本地数据库: %v", cfgErr)
+		dbFallbackWarning = cfgErr.Error()
+	}
+	if ok {
 		seed := databases.KeySeedFor(cfg)
 		if cfg.Dialect == "" || cfg.Dialect == "sqlite" {
 			secure.SetKeySeed(seed)
 		} else if err := db.Reconnect(cfg.Dialect, cfg.DSN()); err != nil {
 			log.Printf("连接远程数据库失败，本次使用本地数据库: %v", err)
+			dbFallbackWarning = err.Error()
 		} else {
 			secure.SetKeySeed(seed)
 		}
@@ -82,7 +89,14 @@ func initDatabase() {
 	model.Migrate()
 	// 数据库就绪后再启用设置缓存，确保读到的是当前库的数据
 	settings.Reload()
+	if dbFallbackWarning != "" {
+		// 由前端启动时读取并弹出提示后清除
+		_ = settings.Set("db.fallbackWarning", dbFallbackWarning)
+	}
 }
+
+// dbFallbackWarning 记录本次启动时远程数据库连接失败的原因（空表示正常）
+var dbFallbackWarning string
 
 func initAutoStart(app *application.App) {
 	if settings.GetString(settings.KeyAutoStartEnabled, "") == "1" {
@@ -111,9 +125,12 @@ func initUpdater() {
 }
 
 func createServices(termSvc *terminal.TerminalService, shellMenuSvc *shellmenu.ShellMenuService) []application.Service {
+	agentSvc := &agent.AgentService{}
+	// 终端会话关闭后释放 AI 对话的内存缓存（持久化记录保留）
+	terminal.SetSessionClosedHook(agentSvc.ForgetSession)
 	return []application.Service{
 		application.NewService(&ai.AIService{}),
-		application.NewService(&agent.AgentService{}),
+		application.NewService(agentSvc),
 		application.NewService(termSvc),
 		application.NewService(&localterminal.LocalTerminalService{}),
 		application.NewService(&sftp.SFTPFileService{}),
@@ -132,6 +149,7 @@ func createServices(termSvc *terminal.TerminalService, shellMenuSvc *shellmenu.S
 		application.NewService(&sshkeys.SSHKeyService{}),
 		application.NewService(&update.UpdateService{}),
 		application.NewService(shellMenuSvc),
+		application.NewService(&tray.TrayService{}),
 		application.NewService(&rest.RestService{}),
 	}
 }
@@ -220,9 +238,6 @@ func main() {
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
 		},
-		Windows: application.WindowsOptions{
-			AdditionalBrowserArgs: []string{"--ignore-certificate-errors"},
-		},
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: "spark-terminal-desktop",
 			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
@@ -238,7 +253,14 @@ func main() {
 	})
 
 	initAutoStart(app)
-	initShellMenu()
+	if settings.GetString(shellmenu.KeyEnabled, "1") != "0" {
+		initShellMenu()
+	} else {
+		// 用户关闭了右键菜单：启动时清理可能残留的旧注册项（如升级前注册的）
+		if err := shellmenu.Unregister(); err != nil {
+			log.Printf("清理系统右键菜单失败: %v", err)
+		}
+	}
 	initUpdater()
 
 	win = createWindow(app)

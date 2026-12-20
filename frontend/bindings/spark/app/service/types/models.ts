@@ -52,6 +52,14 @@ export interface AgentAsk {
 }
 
 /**
+ * AgentContextInfo 是「引用上下文」一键附加所需的终端信息。
+ */
+export interface AgentContextInfo {
+    "cwd": string;
+    "recentOutput": string;
+}
+
+/**
  * AgentConversationInfo is one persisted AI conversation of a server.
  * Transcript carries the UI entries (JSON) only when a specific conversation
  * is selected, to keep the list payload lean.
@@ -71,6 +79,7 @@ export interface AgentDone {
     "sessionId": string;
     "summary"?: string;
     "error"?: string;
+    "usage"?: TokenUsage | null;
 }
 
 /**
@@ -168,6 +177,23 @@ export interface ConnectOptions {
     "keyId": number;
 
     /**
+     * UseAgent authenticates with keys provided by the local SSH agent instead
+     * of an inline private key / password.
+     */
+    "useAgent": boolean;
+
+    /**
+     * AgentSocket optionally overrides the local agent socket / named pipe path.
+     */
+    "agentSocket": string;
+
+    /**
+     * Certificate holds an OpenSSH user certificate (public cert content, usually
+     * id_xxx-cert.pub) combined with the matching private key or agent key.
+     */
+    "certificate": string;
+
+    /**
      * ForwardAgent enables SSH agent forwarding: the remote session can use the
      * local machine's SSH agent identities (SSH-only).
      */
@@ -184,6 +210,16 @@ export interface ConnectOptions {
      * ConnectOptions with its own credentials and host key verification.
      */
     "jump": ConnectOptions[] | null;
+
+    /**
+     * Optional outbound proxy for the first TCP connection (SSH only):
+     * ProxyType is "" (direct), "socks5" or "http" (HTTP CONNECT).
+     */
+    "proxyType": string;
+    "proxyHost": string;
+    "proxyPort": number;
+    "proxyUser": string;
+    "proxyPass": string;
 
     /**
      * Terminal options (SSH only)
@@ -216,6 +252,29 @@ export interface ConnectOptions {
      * Optional pre-assigned session id (used to reuse an existing session)
      */
     "sessionId": string;
+
+    /**
+     * RestoreCwd asks the SSH terminal to start in the last known working
+     * directory of this server (tracked from OSC 7 reports / previous defaultDir).
+     */
+    "restoreCwd"?: boolean;
+
+    /**
+     * InitCommand is an optional command line typed into the shell right after
+     * it starts (used e.g. by "docker exec" to enter a container in a new tab).
+     */
+    "initCommand"?: string;
+}
+
+/**
+ * CronJob describes one entry in the current user's crontab.
+ * LineNo is the 1-based line number in the raw crontab, used as its stable ID.
+ */
+export interface CronJob {
+    "lineNo": number;
+    "schedule": string;
+    "command": string;
+    "enabled": boolean;
 }
 
 /**
@@ -236,6 +295,19 @@ export interface DiskInfo {
     "used": number;
     "avail": number;
     "usePercent": number;
+}
+
+/**
+ * DockerContainer 描述 Docker 的一个容器（运维面板使用）。
+ */
+export interface DockerContainer {
+    "id": string;
+    "name": string;
+    "image": string;
+    "state": string;
+    "status": string;
+    "ports": string;
+    "created": string;
 }
 
 /**
@@ -321,6 +393,11 @@ export interface MirrorDiff {
      * 待传输文件总大小
      */
     "bytes": number;
+
+    /**
+     * 遍历告警（如子目录不可读已跳过）
+     */
+    "warnings"?: string[] | null;
 }
 
 /**
@@ -730,6 +807,40 @@ export interface SessionClosed {
 }
 
 /**
+ * SessionLogFile describes one persisted terminal session log file.
+ */
+export interface SessionLogFile {
+    "name": string;
+    "size": number;
+    "modTime": string;
+}
+
+/**
+ * ShellIntegrationInfo 描述当前 SSH 会话的 Shell 集成状态。
+ */
+export interface ShellIntegrationInfo {
+    /**
+     * bash | zsh | fish
+     */
+    "shell": string;
+
+    /**
+     * 远端 rc 文件绝对路径
+     */
+    "rcFile": string;
+
+    /**
+     * 是否已写入带标记的片段
+     */
+    "installed": boolean;
+
+    /**
+     * 片段内容（供预览 / 复制）
+     */
+    "snippet": string;
+}
+
+/**
  * StreamChunk is returned by ReadStreamChunks for SSE polling.
  */
 export interface StreamChunk {
@@ -799,6 +910,16 @@ export interface StressTestResult {
      * e.g. {"200": 150, "500": 2}
      */
     "statuses": { [_ in string]?: number } | null;
+
+    /**
+     * 用户主动停止
+     */
+    "canceled"?: boolean;
+
+    /**
+     * 参数错误等
+     */
+    "error"?: string;
 }
 
 /**
@@ -947,12 +1068,29 @@ export interface SystemForwardStatus {
 }
 
 /**
+ * SystemdUnit 描述 systemd 的一个服务单元（运维面板使用）。
+ */
+export interface SystemdUnit {
+    "unit": string;
+    "load": string;
+    "active": string;
+    "sub": string;
+    "description": string;
+}
+
+/**
  * TerminalExit is emitted when an SSH terminal session ends.
  */
 export interface TerminalExit {
     "sessionId": string;
     "code": number;
     "error"?: string;
+
+    /**
+     * Unexpected 为 true 表示连接异常断开（网络中断 / 保活超时等），而非用户
+     * 主动退出 shell 或主动断开；前端据此决定是否自动重连。
+     */
+    "unexpected"?: boolean;
 }
 
 /**
@@ -961,6 +1099,15 @@ export interface TerminalExit {
 export interface TerminalOutput {
     "sessionId": string;
     "data": string;
+}
+
+/**
+ * TokenUsage 是一次模型请求的 token 用量统计。
+ */
+export interface TokenUsage {
+    "promptTokens": number;
+    "completionTokens": number;
+    "totalTokens": number;
 }
 
 /**
@@ -1012,6 +1159,11 @@ export interface Tunnel {
 export interface WSConnectRequest {
     "url": string;
     "headers": { [_ in string]?: string } | null;
+
+    /**
+     * skip TLS certificate verification
+     */
+    "insecure"?: boolean;
 }
 
 /**

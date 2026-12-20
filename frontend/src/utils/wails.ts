@@ -20,8 +20,10 @@ import { SshConfigService } from '../../bindings/spark/app/service/sshconfig'
 import { SSHKeyService } from '../../bindings/spark/app/service/sshkeys'
 import { UpdateService } from '../../bindings/spark/app/service/update'
 import { ShellMenuService } from '../../bindings/spark/app/service/shellmenu'
+import { TrayService } from '../../bindings/spark/app/service/tray'
 import { RestService } from '../../bindings/spark/app/service/rest'
 import type { LaunchRequest } from '../../bindings/spark/app/service/shellmenu/models'
+import type { ShellOption } from '../../bindings/spark/app/service/localterminal/models'
 
 import type {
   AgentReply,
@@ -29,6 +31,8 @@ import type {
   AgentAsk,
   AgentOutput,
   AgentDone,
+  AgentContextInfo,
+  TokenUsage,
   AgentConversationInfo,
   AIConfig,
   AIProviderInfo,
@@ -53,6 +57,10 @@ import type {
   BatchExecResult,
   MirrorItem,
   MirrorDiff,
+  SystemdUnit,
+  DockerContainer,
+  CronJob,
+  ShellIntegrationInfo,
 } from '../../bindings/spark/app/service/types/models'
 import type {
   SavedConnection,
@@ -93,6 +101,7 @@ export {
   SSHKeyService,
   UpdateService,
   ShellMenuService,
+  TrayService,
   RestService,
 }
 export type {
@@ -101,6 +110,8 @@ export type {
   AgentAsk,
   AgentOutput,
   AgentDone,
+  AgentContextInfo,
+  TokenUsage,
   AgentConversationInfo,
   AIConfig,
   AIProviderInfo,
@@ -136,6 +147,7 @@ export type {
   DedupResult,
   TunnelInfo,
   LaunchRequest,
+  ShellOption,
   RestRequest,
   RestResponse,
   OSUser,
@@ -143,6 +155,10 @@ export type {
   BatchExecResult,
   MirrorItem,
   MirrorDiff,
+  SystemdUnit,
+  DockerContainer,
+  CronJob,
+  ShellIntegrationInfo,
 }
 
 // 绑定模型为接口且字段全必填，这里提供带默认值的工厂函数便于构造。
@@ -156,9 +172,17 @@ export function makeConnectOptions(partial: Partial<ConnectOptions> = {}): Conne
     privateKey: '',
     passphrase: '',
     keyId: 0,
+    useAgent: false,
+    agentSocket: '',
+    certificate: '',
     forwardAgent: false,
     jumpId: 0,
     jump: [],
+    proxyType: '',
+    proxyHost: '',
+    proxyPort: 0,
+    proxyUser: '',
+    proxyPass: '',
     rows: 24,
     cols: 80,
     shell: '',
@@ -184,8 +208,16 @@ export function makeSavedConnection(partial: Partial<SavedConnection> = {}): Sav
     privateKey: '',
     passphrase: '',
     keyId: 0,
+    useAgent: false,
+    agentSocket: '',
+    certificate: '',
     forwardAgent: false,
     jumpId: 0,
+    proxyType: '',
+    proxyHost: '',
+    proxyPort: 0,
+    proxyUser: '',
+    proxyPass: '',
     defaultDir: '',
     tls: false,
     createdAt: '',
@@ -248,12 +280,21 @@ export function makeChatMessage(role: string, content: string): ChatMessage {
 }
 
 // 后端事件名
+// AgentReasoning 是推理模型单步思考过程事件（后端通过事件推送，不在绑定类型里）
+export interface AgentReasoning {
+  sessionId: string
+  step: number
+  text: string
+  durationMs?: number
+}
+
 export const EVENTS = {
   aiDelta: 'ai:delta',
   agentReply: 'agent:reply',
   agentStep: 'agent:step',
   agentAsk: 'agent:ask',
   agentOutput: 'agent:output',
+  agentReasoning: 'agent:reasoning',
   agentDone: 'agent:done',
   terminalOutput: 'terminal:output',
   terminalExit: 'terminal:exit',

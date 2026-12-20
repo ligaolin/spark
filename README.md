@@ -20,7 +20,7 @@
 
 ## 从源码构建
 
-需要 Go 1.24+、Node.js 18+ 与 [wails3 CLI](https://v3.wails.io/)。
+需要 Go 1.26.4+、Node.js 18+ 与 [wails3 CLI](https://v3.wails.io/)。
 
 ```bash
 cd frontend && npm install && cd ..

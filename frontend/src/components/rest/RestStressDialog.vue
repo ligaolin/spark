@@ -21,8 +21,14 @@
 
         <div class="stress-result" v-if="result">
             <div class="stress-summary">
-                <el-tag :type="result.failure === 0 ? 'success' : 'warning'" size="large">
-                    {{ result.failure === 0 ? '全部通过' : result.success + ' 成功 / ' + result.failure + ' 失败' }}
+                <el-tag :type="result.canceled ? 'info' : result.failure === 0 ? 'success' : 'warning'" size="large">
+                    {{
+                        result.canceled
+                            ? `已停止（${result.total} 次）`
+                            : result.failure === 0
+                              ? '全部通过'
+                              : result.success + ' 成功 / ' + result.failure + ' 失败'
+                    }}
                 </el-tag>
                 <span class="stress-qps">QPS: {{ result.qps }}</span>
                 <span class="stress-dur">{{ result.duration }} ms</span>
@@ -56,9 +62,8 @@
 
         <template #footer>
             <el-button @click="emit('update:modelValue', false)" :disabled="running">关闭</el-button>
-            <el-button type="warning" @click="start" :loading="running" :disabled="!url">
-                {{ running ? '测试中...' : '开始压测' }}
-            </el-button>
+            <el-button v-if="running" type="danger" @click="emit('stop')">停止压测</el-button>
+            <el-button v-else type="warning" @click="start" :disabled="!url">开始压测</el-button>
         </template>
     </el-dialog>
 </template>

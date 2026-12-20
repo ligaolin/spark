@@ -27,14 +27,14 @@ jobs:
         shell: bash
         run: |
           go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0-beta.4
-          go install github.com/go-task/task/v3/cmd/task@latest
+          go install github.com/go-task/task/v3/cmd/task@v3.40.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Full build (frontend + backend)
         run: task build
 
       - name: Backend tests
-        run: go test ./app/...
+        run: go test -race -timeout 180s ./app/...
 
       - name: Go vet
         run: go vet . ./app/...
